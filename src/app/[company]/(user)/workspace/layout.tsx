@@ -11,6 +11,7 @@ import { CompanySettingsProvider } from "@/context/CompanySettingsContext";
 import useIdleLogout from "@/hooks/useIdleLogout";
 import { useUser } from "@/context/CurrentUserContext";
 import { canAccess, getFirstAccessiblePath, getRequiredPermissionForPath } from "@/lib/accessControl";
+import OrderConfirmedToast from "@/components/notifications/OrderConfirmedToast";
 
 const AdminLayout = dynamic(() => import("@/layout/AdminLayout"), {
   ssr: false,
@@ -156,6 +157,7 @@ export default function CompanyLayout({
             <div
               className={`${inter.className} font-sans antialiased text-gray-800 dark:text-white/90`}
             >
+              <OrderConfirmedToast company={tenant} />
               {isLiveBilling ? children : <AdminLayout>{children}</AdminLayout>}
             </div>
           </SidebarProvider>

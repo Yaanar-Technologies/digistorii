@@ -58,30 +58,61 @@ export async function generateNextCreditNoteNumber(
   return { creditNoteNo, financialYear: fy };
 }
 
+function cleanStreetAddress(
+  line1?: string | null,
+  line2?: string | null,
+  line3?: string | null,
+  city?: string | null,
+  name?: string | null
+): string {
+  let l1 = (line1 || "").trim();
+  if (name && l1) {
+    const cleanName = name.trim().toLowerCase();
+    if (l1.toLowerCase().startsWith(cleanName)) {
+      l1 = l1.substring(cleanName.length).replace(/^[,\s-]+/, "").trim();
+    }
+  }
+  return [l1, line2, line3, city].filter(Boolean).map((s) => String(s).trim()).filter(Boolean).join(", ");
+}
+
+function formatPaymentMode(method?: string | null): string {
+  if (!method) return "Prepaid";
+  const m = method.toLowerCase();
+  if (m === "cod") return "Cash on Delivery (COD)";
+  if (m === "upi") return "Prepaid (UPI)";
+  if (m === "card") return "Prepaid (Card)";
+  if (m === "netbanking") return "Prepaid (Net Banking)";
+  if (m === "wallet") return "Prepaid (Wallet)";
+  return `Prepaid (${method.toUpperCase()})`;
+}
+
+function formatInvoiceDate(d?: string | Date | null): string {
+  if (!d) return "-";
+  const date = new Date(d);
+  return isNaN(date.getTime())
+    ? String(d)
+    : date.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
+}
+
 export async function generateTaxInvoiceForOrder(
   client: Queryable,
   schema: string,
   orderId: number
 ): Promise<any> {
-  // Check if invoice already exists
-  const existingRes = await client.query(
-    `SELECT * FROM "${schema}".tax_invoices WHERE order_id = $1 LIMIT 1`,
-    [orderId]
-  );
-  if (existingRes.rowCount && existingRes.rowCount > 0) {
-    return existingRes.rows[0];
-  }
-
   // Load Order with Customer & Address
   const orderRes = await client.query(
     `SELECT
        o.id, o.order_no, o.company_id, o.customer_id, o.total_amount, o.subtotal,
        o.tax_amount, o.shipping_fee, o.discount_amount, o.payment_method, o.created_at,
-       ca.recipient_name, ca.address_line1, ca.address_line2, ca.city, ca.state, ca.pincode,
+       ca.recipient_name, ca.address_line1, ca.address_line2, ca.address_line3, ca.city, ca.state, ca.pincode, ca.recipient_phone,
+       ba.recipient_name AS billing_name, ba.address_line1 AS billing_line1, ba.address_line2 AS billing_line2,
+       ba.address_line3 AS billing_line3, ba.city AS billing_city, ba.state AS billing_state, ba.pincode AS billing_pincode,
+       ba.recipient_phone AS billing_phone,
        c.name AS customer_name, c.email AS customer_email, c.phone AS customer_phone,
-       comp.company_name, comp.gst_number AS seller_gstin, comp.state AS seller_state, comp.address AS seller_address
+       comp.company_name, comp.gst_number AS seller_gstin, comp.state AS seller_state, comp.address AS seller_address, comp.city AS seller_city
      FROM "${schema}".online_orders o
      LEFT JOIN "${schema}".customer_addresses ca ON ca.id = o.shipping_address_id
+     LEFT JOIN "${schema}".customer_addresses ba ON ba.id = o.billing_address_id
      LEFT JOIN "${schema}".customers c ON c.id = o.customer_id
      LEFT JOIN public.companies comp ON comp.id = o.company_id
      WHERE o.id = $1`,
@@ -96,11 +127,15 @@ export async function generateTaxInvoiceForOrder(
   const sellerState = order.seller_state || "Tamil Nadu";
   const buyerState = order.state || "Tamil Nadu";
 
-  // Fetch Items
+  // Fetch Items with Variant Details
   const itemsRes = await client.query(
-    `SELECT variant_id, product_name, hsn_no, qty, rate, discount, tax_amount
-     FROM "${schema}".online_order_items
-     WHERE order_id = $1`,
+    `SELECT oi.id, oi.variant_id, oi.product_name, oi.hsn_no, oi.qty, oi.rate, oi.discount, oi.tax_amount, oi.line_total,
+            pv.sku, pcl.color_name as color, pv.size
+     FROM "${schema}".online_order_items oi
+     LEFT JOIN "${schema}".product_variants pv ON pv.id = oi.variant_id
+     LEFT JOIN "${schema}".product_colors pcl ON pcl.id = pv.color_id
+     WHERE oi.order_id = $1
+     ORDER BY oi.id ASC`,
     [orderId]
   );
 
@@ -110,15 +145,22 @@ export async function generateTaxInvoiceForOrder(
   const itemsJson: ItemGstBreakdown[] = itemsRes.rows.map((r) => {
     const qty = Number(r.qty || 1);
     const rate = Number(r.rate || 0);
-    const taxableVal = Number((qty * rate).toFixed(2));
+    const discount = Number(r.discount || 0);
+    const grossVal = Number((qty * rate).toFixed(2));
+    const taxableVal = Math.max(0, Number((grossVal - discount).toFixed(2)));
     const itemGst = calculateGstSplit(sellerState, buyerState, taxableVal, 5);
 
     return {
       variantId: Number(r.variant_id || 0),
       productName: r.product_name,
+      sku: r.sku || undefined,
+      color: r.color || undefined,
+      size: r.size || undefined,
       hsnCode: r.hsn_no || "5208", // standard textile/apparel HSN
       qty,
       rate,
+      grossRate: rate,
+      discount,
       taxableValue: taxableVal,
       taxRatePercent: 5,
       cgstAmount: itemGst.cgstAmount,
@@ -129,54 +171,97 @@ export async function generateTaxInvoiceForOrder(
     };
   });
 
-  const { invoiceNo, financialYear } = await generateNextInvoiceNumber(client, schema);
+  const billingName = order.billing_name || order.customer_name || order.recipient_name || "Valued Customer";
+  const billingStreet = cleanStreetAddress(
+    order.billing_line1 || order.address_line1,
+    order.billing_line2 || order.address_line2,
+    order.billing_line3 || order.address_line3,
+    order.billing_city || order.city,
+    billingName
+  );
+  const billingState = order.billing_state || order.state || "Tamil Nadu";
+  const billingPincode = order.billing_pincode || order.pincode || "";
+  const billingPhone = order.billing_phone || order.customer_phone || order.recipient_phone || "";
 
-  const fullShippingAddress = [
-    order.recipient_name,
+  const shippingName = order.recipient_name || order.customer_name || "Valued Customer";
+  const shippingStreet = cleanStreetAddress(
     order.address_line1,
     order.address_line2,
+    order.address_line3,
     order.city,
-    order.state,
-    order.pincode,
-  ]
-    .filter(Boolean)
-    .join(", ");
+    shippingName
+  );
+  const shippingState = order.state || "Tamil Nadu";
+  const shippingPincode = order.pincode || "";
+  const shippingPhone = order.recipient_phone || order.customer_phone || "";
 
-  const insertRes = await client.query(
-    `INSERT INTO "${schema}".tax_invoices (
-       company_id, order_id, invoice_no, financial_year, invoice_date,
-       customer_name, customer_gstin, billing_address, shipping_address,
-       place_of_supply, state_code, is_interstate,
-       subtotal, cgst_amount, sgst_amount, igst_amount, total_tax, total_amount,
-       items, created_at, updated_at
-     )
-     VALUES ($1, $2, $3, $4, NOW(), $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW(), NOW())
-     ON CONFLICT (order_id) DO UPDATE
-     SET updated_at = NOW()
-     RETURNING *`,
-    [
-      order.company_id,
-      orderId,
-      invoiceNo,
-      financialYear,
-      order.customer_name || order.recipient_name || "Valued Customer",
-      null, // Retail B2C customer GSTIN null
-      fullShippingAddress,
-      fullShippingAddress,
-      gstSplit.placeOfSupply,
-      gstSplit.stateCode,
-      gstSplit.isInterstate,
-      rawSubtotal,
-      gstSplit.cgstAmount,
-      gstSplit.sgstAmount,
-      gstSplit.igstAmount,
-      gstSplit.totalTax,
-      Number(order.total_amount),
-      JSON.stringify(itemsJson),
-    ]
+  // Check if invoice already exists
+  const existingRes = await client.query(
+    `SELECT * FROM "${schema}".tax_invoices WHERE order_id = $1 LIMIT 1`,
+    [orderId]
   );
 
-  return insertRes.rows[0];
+  let invoiceRow: any;
+  if (existingRes.rowCount && existingRes.rowCount > 0) {
+    invoiceRow = existingRes.rows[0];
+  } else {
+    const { invoiceNo, financialYear } = await generateNextInvoiceNumber(client, schema);
+    const insertRes = await client.query(
+      `INSERT INTO "${schema}".tax_invoices (
+         company_id, order_id, invoice_no, financial_year, invoice_date,
+         customer_name, customer_gstin, billing_address, shipping_address,
+         place_of_supply, state_code, is_interstate,
+         subtotal, cgst_amount, sgst_amount, igst_amount, total_tax, total_amount,
+         items, created_at, updated_at
+       )
+       VALUES ($1, $2, $3, $4, NOW(), $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW(), NOW())
+       ON CONFLICT (order_id) DO UPDATE
+       SET updated_at = NOW()
+       RETURNING *`,
+      [
+        order.company_id,
+        orderId,
+        invoiceNo,
+        financialYear,
+        billingName,
+        null, // Retail B2C customer GSTIN null
+        billingStreet ? `${billingStreet}, ${billingState} - ${billingPincode}` : "Customer Address",
+        shippingStreet ? `${shippingStreet}, ${shippingState} - ${shippingPincode}` : "Customer Address",
+        gstSplit.placeOfSupply,
+        gstSplit.stateCode,
+        gstSplit.isInterstate,
+        rawSubtotal,
+        gstSplit.cgstAmount,
+        gstSplit.sgstAmount,
+        gstSplit.igstAmount,
+        gstSplit.totalTax,
+        Number(order.total_amount),
+        JSON.stringify(itemsJson),
+      ]
+    );
+    invoiceRow = insertRes.rows[0];
+  }
+
+  return {
+    ...invoiceRow,
+    order_no: order.order_no,
+    order_date: order.created_at,
+    payment_method: order.payment_method,
+    shipping_fee: Number(order.shipping_fee || 0),
+    discount_amount: Number(order.discount_amount || 0),
+    billing_name: billingName,
+    billing_street: billingStreet,
+    billing_state: billingState,
+    billing_pincode: billingPincode,
+    billing_phone: billingPhone,
+    shipping_name: shippingName,
+    shipping_street: shippingStreet,
+    shipping_state: shippingState,
+    shipping_pincode: shippingPincode,
+    shipping_phone: shippingPhone,
+    customer_phone: order.customer_phone,
+    items: itemsJson,
+  };
 }
 
 export async function generateCreditNoteForReturn(
@@ -260,55 +345,356 @@ export function renderInvoiceHtml(
   options?: { companySlug?: string; orderId?: number }
 ): string {
   const items: ItemGstBreakdown[] = Array.isArray(invoice.items) ? invoice.items : [];
-  const wordsTotal = numberToWordsIndian(Number(invoice.total_amount));
+  const wordsTotal = numberToWordsIndian(Number(invoice.total_amount || 0));
   const companySlug = options?.companySlug || "";
   const orderId = options?.orderId || invoice.order_id || "";
   const backUrl = companySlug
     ? (orderId ? `/${companySlug}/workspace/ecom-orders/${orderId}` : `/${companySlug}/workspace/ecom-orders`)
     : "/workspace/ecom-orders";
 
+  const sellerName = company.company_name || "Noble Shoppers";
+  const sellerAddress = [company.address, company.city, company.state, company.country].filter(Boolean).join(", ") || "Corporate Office, Chennai, Tamil Nadu";
+  const sellerGstin = company.gst_number || "33AAAAA0000A1Z5";
+
+  const orderNo = invoice.order_no || (invoice.order_id ? `ORD-${invoice.order_id}` : "-");
+  const orderDate = formatInvoiceDate(invoice.order_date || invoice.invoice_date);
+  const paymentMode = formatPaymentMode(invoice.payment_method);
+  const invoiceNo = invoice.invoice_no || `INV-${orderId}`;
+  const invoiceDate = formatInvoiceDate(invoice.invoice_date);
+  const placeOfSupply = invoice.place_of_supply || "Tamil Nadu";
+  const stateCode = invoice.state_code || "33";
+
+  const billingName = invoice.billing_name || invoice.customer_name || "Valued Customer";
+  const billingStreet = invoice.billing_street || invoice.billing_address || "Customer Address";
+  const billingState = invoice.billing_state || placeOfSupply;
+  const billingPincode = invoice.billing_pincode || "";
+  const billingPhone = invoice.billing_phone || invoice.customer_phone || "";
+
+  const shippingName = invoice.shipping_name || invoice.customer_name || "Valued Customer";
+  const shippingStreet = invoice.shipping_street || invoice.shipping_address || "Customer Address";
+  const shippingState = invoice.shipping_state || placeOfSupply;
+  const shippingPincode = invoice.shipping_pincode || "";
+  const shippingPhone = invoice.shipping_phone || invoice.customer_phone || "";
+
+  const totalQty = items.reduce((acc, it) => acc + (Number(it.qty) || 0), 0);
+  const totalDiscount = items.reduce((acc, it) => acc + (Number(it.discount) || 0), 0);
+  const totalTaxable = items.reduce((acc, it) => acc + (Number(it.taxableValue) || 0), 0);
+  const totalTax = items.reduce((acc, it) => acc + (Number(it.totalTax) || 0), 0);
+  const totalLineTotal = items.reduce((acc, it) => acc + (Number(it.lineTotal) || 0), 0);
+
+  const orderDiscount = Number(invoice.discount_amount || 0);
+  const shippingFee = Number(invoice.shipping_fee || 0);
+  const grandTotal = Number(invoice.total_amount || 0);
+
+  // Exact paisa reconciliation
+  const calculatedSum = totalTaxable - orderDiscount + totalTax + shippingFee;
+  const roundOff = Number((grandTotal - calculatedSum).toFixed(2));
+
   return `
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Tax Invoice - ${invoice.invoice_no}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tax Invoice - ${invoiceNo}</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13px; line-height: 1.4; color: #1e293b; margin: 0; padding: 24px; background: #fff; }
-    .invoice-card { max-width: 800px; margin: 0 auto; border: 1px solid #cbd5e1; padding: 28px; border-radius: 8px; }
-    .header-row { display: flex; justify-content: space-between; border-bottom: 2px solid #0f172a; padding-bottom: 16px; margin-bottom: 20px; }
-    .company-name { font-size: 22px; font-weight: 800; color: #0f172a; }
-    .invoice-title { font-size: 20px; font-weight: 800; color: #4338ca; text-align: right; }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 24px; }
-    .info-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 12px; }
-    .info-title { font-weight: 700; font-size: 12px; text-transform: uppercase; color: #64748b; margin-bottom: 6px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 16px; margin-bottom: 20px; }
-    th { background: #f1f5f9; color: #334155; font-size: 11px; text-transform: uppercase; font-weight: 700; border: 1px solid #cbd5e1; padding: 8px; text-align: left; }
-    td { border: 1px solid #e2e8f0; padding: 8px; font-size: 12px; }
-    .text-right { text-align: right; }
+    @page {
+      size: A4 portrait;
+      margin: 8mm 10mm;
+    }
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 11px;
+      line-height: 1.35;
+      color: #111827;
+      margin: 0;
+      padding: 16px;
+      background: #f8fafc;
+    }
+    .screen-controls {
+      max-width: 780px;
+      margin: 0 auto 12px auto;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .btn-back {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      background: #ffffff;
+      color: #374151;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .btn-back:hover {
+      background: #f3f4f6;
+    }
+    .btn-print {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 14px;
+      background: #111827;
+      color: #ffffff;
+      border: none;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-print:hover {
+      background: #1f2937;
+    }
+    .invoice-card {
+      max-width: 780px;
+      margin: 0 auto;
+      background: #ffffff;
+      border: 1px solid #d1d5db;
+      border-radius: 4px;
+      padding: 18px 22px;
+    }
+    .header-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 10px;
+    }
+    .header-table td {
+      vertical-align: top;
+      padding: 0;
+    }
+    .company-title {
+      font-size: 16px;
+      font-weight: 700;
+      color: #111827;
+      line-height: 1.2;
+    }
+    .company-sub {
+      font-size: 10.5px;
+      color: #4b5563;
+      margin-top: 2px;
+    }
+    .invoice-title {
+      font-size: 18px;
+      font-weight: 800;
+      letter-spacing: 0.5px;
+      color: #111827;
+      text-align: right;
+      line-height: 1.1;
+    }
+    .invoice-subtitle {
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      color: #6b7280;
+      text-align: right;
+      margin-top: 2px;
+    }
+    .meta-bar {
+      width: 100%;
+      border-collapse: collapse;
+      border: 1px solid #e5e7eb;
+      margin-bottom: 10px;
+    }
+    .meta-col {
+      width: 50%;
+      padding: 6px 10px;
+      vertical-align: top;
+      font-size: 10.5px;
+    }
+    .meta-col:first-child {
+      border-right: 1px solid #e5e7eb;
+    }
+    .meta-item {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 2px;
+    }
+    .meta-label {
+      color: #6b7280;
+      font-weight: 500;
+    }
+    .meta-value {
+      color: #111827;
+      font-weight: 600;
+    }
+    .address-bar {
+      width: 100%;
+      border-collapse: collapse;
+      border: 1px solid #e5e7eb;
+      margin-bottom: 10px;
+    }
+    .address-col {
+      width: 50%;
+      padding: 6px 10px;
+      vertical-align: top;
+      font-size: 10.5px;
+    }
+    .address-col:first-child {
+      border-right: 1px solid #e5e7eb;
+    }
+    .address-header {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: #374151;
+      margin-bottom: 4px;
+      border-bottom: 1px solid #f3f4f6;
+      padding-bottom: 2px;
+    }
+    .address-name {
+      font-size: 11px;
+      font-weight: 700;
+      color: #111827;
+    }
+    .address-body {
+      color: #4b5563;
+      margin-top: 2px;
+      line-height: 1.3;
+    }
+    .address-meta {
+      color: #374151;
+      margin-top: 3px;
+      font-size: 10px;
+    }
+    .items-table {
+      width: 100%;
+      border-collapse: collapse;
+      border: 1px solid #e5e7eb;
+      margin-bottom: 10px;
+    }
+    .items-table th {
+      background: #f9fafb;
+      border: 1px solid #e5e7eb;
+      padding: 5px 6px;
+      font-size: 10px;
+      font-weight: 700;
+      color: #374151;
+      text-transform: uppercase;
+      letter-spacing: 0.2px;
+    }
+    .items-table td {
+      border: 1px solid #e5e7eb;
+      padding: 5px 6px;
+      font-size: 10.5px;
+      vertical-align: top;
+    }
+    .items-table tfoot td {
+      background: #f9fafb;
+      border: 1px solid #e5e7eb;
+      padding: 5px 6px;
+      font-size: 10.5px;
+      font-weight: 700;
+    }
+    .product-title {
+      font-weight: 700;
+      color: #111827;
+    }
+    .product-variant {
+      font-size: 9.5px;
+      color: #4b5563;
+      margin-top: 1px;
+    }
+    .tax-rate-sub {
+      font-size: 8.5px;
+      color: #6b7280;
+      line-height: 1.1;
+    }
     .text-center { text-align: center; }
-    .totals-table { width: 340px; margin-left: auto; border-collapse: collapse; }
-    .totals-table td { padding: 6px 12px; border: none; }
-    .totals-table tr.grand-total { font-size: 15px; font-weight: 800; border-top: 2px solid #0f172a; border-bottom: 2px solid #0f172a; }
-    .words-box { margin-top: 20px; padding: 10px; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; font-size: 12px; }
-    .footer { margin-top: 36px; border-top: 1px solid #e2e8f0; padding-top: 14px; font-size: 11px; color: #64748b; text-align: center; }
+    .text-right { text-align: right; }
+    .text-left { text-align: left; }
+    .font-bold { font-weight: 700; }
+    .summary-container {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      margin-bottom: 10px;
+    }
+    .words-block {
+      flex: 1;
+      border: 1px solid #e5e7eb;
+      padding: 8px 10px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      background: #fafafa;
+    }
+    .words-title {
+      font-weight: 700;
+      font-size: 10px;
+      text-transform: uppercase;
+      color: #6b7280;
+      margin-bottom: 2px;
+    }
+    .words-text {
+      font-weight: 600;
+      color: #111827;
+      line-height: 1.3;
+    }
+    .summary-table {
+      width: 320px;
+      border-collapse: collapse;
+      border: 1px solid #e5e7eb;
+    }
+    .summary-table td {
+      padding: 4px 8px;
+      font-size: 10.5px;
+      border-bottom: 1px solid #f3f4f6;
+    }
+    .summary-table tr:last-child td {
+      border-bottom: none;
+    }
+    .summary-table tr.grand-total td {
+      border-top: 1px solid #111827;
+      border-bottom: 1px solid #111827;
+      background: #f9fafb;
+      font-size: 12px;
+      font-weight: 800;
+    }
+    .invoice-footer {
+      border-top: 1px solid #e5e7eb;
+      padding-top: 8px;
+      margin-top: 6px;
+      font-size: 9.5px;
+      color: #6b7280;
+      text-align: center;
+      line-height: 1.4;
+    }
     @media print {
-      body { padding: 0; background: #fff; }
-      .invoice-card { border: none; padding: 0; max-width: 100%; }
-      .no-print { display: none; }
+      body {
+        padding: 0 !important;
+        margin: 0 !important;
+        background: #ffffff !important;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      .screen-controls, .no-print, .print\\:hidden {
+        display: none !important;
+      }
+      .invoice-card {
+        border: none !important;
+        padding: 0 !important;
+        max-width: 100% !important;
+        margin: 0 !important;
+        box-shadow: none !important;
+      }
     }
   </style>
 </head>
 <body>
-  <div class="no-print" style="max-width: 800px; margin: 0 auto 16px auto; display: flex; justify-content: space-between; align-items: center;">
-    <a href="${backUrl}" onclick="if (window.history.length > 1) { window.history.back(); return false; }" style="display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; background: #f1f5f9; color: #334155; text-decoration: none; border: 1px solid #cbd5e1; border-radius: 6px; font-weight: 600; font-size: 13px; cursor: pointer;">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M19 12H5M12 19l-7-7 7-7"/>
-      </svg>
-      Back to Order
-    </a>
-    <button onclick="window.print()" style="display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; background: #4f46e5; color: white; border: none; border-radius: 6px; font-weight: 600; font-size: 13px; cursor: pointer;">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <div class="screen-controls no-print print:hidden">
+   
+    <button onclick="window.print()" class="btn-print">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 4px;">
         <polyline points="6 9 6 2 18 2 18 9"></polyline>
         <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path>
         <rect x="6" y="14" width="12" height="8"></rect>
@@ -318,111 +704,171 @@ export function renderInvoiceHtml(
   </div>
 
   <div class="invoice-card">
-    <div class="header-row">
-      <div>
-        <div class="company-name">${company.company_name || "Nalli Silks"}</div>
-        <div style="font-size: 12px; color: #475569; margin-top: 4px;">
-          ${company.address || "Corporate Office"}, ${company.city || "Chennai"}, ${company.state || "Tamil Nadu"}
-        </div>
-        <div style="font-size: 12px; font-weight: 600; margin-top: 4px;">
-          GSTIN: ${company.gst_number || "33AAAAA0000A1Z5"}
-        </div>
-      </div>
-      <div>
-        <div class="invoice-title">TAX INVOICE</div>
-        <div style="font-size: 12px; color: #475569; text-align: right; margin-top: 4px;">
-          Invoice No: <strong>${invoice.invoice_no}</strong>
-        </div>
-        <div style="font-size: 12px; color: #475569; text-align: right; margin-top: 2px;">
-          Date: ${new Date(invoice.invoice_date).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}
-        </div>
-        <div style="font-size: 12px; color: #475569; text-align: right; margin-top: 2px;">
-          Place of Supply: <strong>${invoice.place_of_supply} (${invoice.state_code})</strong>
-        </div>
-      </div>
-    </div>
+    <table class="header-table">
+      <tr>
+        <td style="width: 60%;">
+          <div class="company-title">${sellerName}</div>
+          <div class="company-sub">${sellerAddress}</div>
+          <div class="company-sub" style="font-weight: 600; margin-top: 3px;">GSTIN: ${sellerGstin}</div>
+        </td>
+        <td style="width: 40%; text-align: right;">
+          <div class="invoice-title">TAX INVOICE</div>
+          <div class="invoice-subtitle">Original For Recipient</div>
+        </td>
+      </tr>
+    </table>
 
-    <div class="grid-2">
-      <div class="info-box">
-        <div class="info-title">Billed & Shipped To:</div>
-        <div style="font-weight: 700; font-size: 13px;">${invoice.customer_name}</div>
-        <div style="color: #475569; margin-top: 3px;">${invoice.shipping_address || "Customer Address"}</div>
-        <div style="margin-top: 4px;">GSTIN/UIN: <em>Unregistered (B2C)</em></div>
-      </div>
+    <table class="meta-bar">
+      <tr>
+        <td class="meta-col">
+          <div class="meta-item"><span class="meta-label">Order Number:</span> <span class="meta-value">${orderNo}</span></div>
+          <div class="meta-item"><span class="meta-label">Order Date:</span> <span class="meta-value">${orderDate}</span></div>
+          <div class="meta-item"><span class="meta-label">Payment Mode:</span> <span class="meta-value">${paymentMode}</span></div>
+        </td>
+        <td class="meta-col">
+          <div class="meta-item"><span class="meta-label">Invoice Number:</span> <span class="meta-value">${invoiceNo}</span></div>
+          <div class="meta-item"><span class="meta-label">Invoice Date:</span> <span class="meta-value">${invoiceDate}</span></div>
+          <div class="meta-item"><span class="meta-label">Place of Supply:</span> <span class="meta-value">${placeOfSupply} (${stateCode})</span></div>
+        </td>
+      </tr>
+    </table>
 
-      <div class="info-box">
-        <div class="info-title">Statutory Declarations:</div>
-        <div>Reverse Charge (RCM): <strong>No</strong></div>
-        <div>State Code: <strong>${invoice.state_code}</strong></div>
-        <div>Supply Type: <strong>${invoice.is_interstate ? "Inter-State (IGST)" : "Intra-State (CGST + SGST)"}</strong></div>
-      </div>
-    </div>
+    <table class="address-bar">
+      <tr>
+        <td class="address-col">
+          <div class="address-header">BILL TO</div>
+          <div class="address-name">${billingName}</div>
+          <div class="address-body">
+            ${billingStreet || "Address on File"}<br/>
+            ${billingState}${billingPincode ? ` - ${billingPincode}` : ""}
+          </div>
+          <div class="address-meta">
+            ${billingPhone ? `Phone: ${billingPhone}<br/>` : ""}
+            GSTIN/UIN: <em>${invoice.customer_gstin || "Unregistered (B2C)"}</em>
+          </div>
+        </td>
+        <td class="address-col">
+          <div class="address-header">SHIP TO</div>
+          <div class="address-name">${shippingName}</div>
+          <div class="address-body">
+            ${shippingStreet || "Address on File"}<br/>
+            ${shippingState}${shippingPincode ? ` - ${shippingPincode}` : ""}
+          </div>
+          <div class="address-meta">
+            ${shippingPhone ? `Phone: ${shippingPhone}` : ""}
+          </div>
+        </td>
+      </tr>
+    </table>
 
-    <table>
+    <table class="items-table">
       <thead>
         <tr>
-          <th style="width: 30px;">#</th>
-          <th>Description of Goods</th>
-          <th class="text-center" style="width: 70px;">HSN</th>
-          <th class="text-center" style="width: 40px;">Qty</th>
-          <th class="text-right" style="width: 80px;">Rate (₹)</th>
-          <th class="text-right" style="width: 90px;">Taxable (₹)</th>
-          <th class="text-right" style="width: 70px;">GST %</th>
-          <th class="text-right" style="width: 90px;">Total (₹)</th>
+          <th style="width: 28px;" class="text-center">SN.</th>
+          <th>Description</th>
+          <th style="width: 55px;" class="text-center">HSN</th>
+          <th style="width: 36px;" class="text-center">Qty.</th>
+          <th style="width: 75px;" class="text-right">Gross Rate (Rs.)</th>
+          <th style="width: 65px;" class="text-right">Discount (Rs.)</th>
+          <th style="width: 80px;" class="text-right">Taxable Value (Rs.)</th>
+          <th style="width: 95px;" class="text-right">Tax (Rs.)</th>
+          <th style="width: 80px;" class="text-right">Total (Rs.)</th>
         </tr>
       </thead>
       <tbody>
-        ${items
-      .map(
-        (it, idx) => `
+        ${items.map((it, idx) => {
+    const variantParts: string[] = [];
+    if (it.color) variantParts.push(`Color: ${it.color}`);
+    if (it.size) variantParts.push(`Size: ${it.size}`);
+    const variantStr = variantParts.length > 0 ? variantParts.join(" | ") : "";
+    const grossRate = Number(it.grossRate || it.rate || 0);
+    const discount = Number(it.discount || 0);
+    const taxableVal = Number(it.taxableValue || 0);
+    const lineTax = Number(it.totalTax || 0);
+    const lineTot = Number(it.lineTotal || 0);
+
+    return `
           <tr>
             <td class="text-center">${idx + 1}</td>
-            <td><strong>${it.productName}</strong></td>
+            <td>
+              <div class="product-title">${it.productName}</div>
+              ${variantStr ? `<div class="product-variant">${variantStr}</div>` : ""}
+            </td>
             <td class="text-center">${it.hsnCode || "5208"}</td>
             <td class="text-center">${it.qty}</td>
-            <td class="text-right">${it.rate.toFixed(2)}</td>
-            <td class="text-right">${it.taxableValue.toFixed(2)}</td>
-            <td class="text-right">${it.taxRatePercent}%</td>
-            <td class="text-right font-weight: 700;">${it.lineTotal.toFixed(2)}</td>
-          </tr>`
-      )
-      .join("")}
+            <td class="text-right">Rs. ${grossRate.toFixed(2)}</td>
+            <td class="text-right">${discount > 0 ? `Rs. ${discount.toFixed(2)}` : "-"}</td>
+            <td class="text-right">Rs. ${taxableVal.toFixed(2)}</td>
+            <td class="text-right">
+              Rs. ${lineTax.toFixed(2)}
+              <div class="tax-rate-sub">${invoice.is_interstate ? `(IGST ${it.taxRatePercent}%)` : `(CGST ${it.taxRatePercent / 2}% + SGST ${it.taxRatePercent / 2}%)`}</div>
+            </td>
+            <td class="text-right font-bold">Rs. ${lineTot.toFixed(2)}</td>
+          </tr>`;
+  }).join("")}
       </tbody>
+      <tfoot>
+        <tr>
+          <td colspan="3" class="text-right font-bold">Total</td>
+          <td class="text-center font-bold">${totalQty}</td>
+          <td></td>
+          <td class="text-right font-bold">${totalDiscount > 0 ? `Rs. ${totalDiscount.toFixed(2)}` : "-"}</td>
+          <td class="text-right font-bold">Rs. ${totalTaxable.toFixed(2)}</td>
+          <td class="text-right font-bold">Rs. ${totalTax.toFixed(2)}</td>
+          <td class="text-right font-bold">Rs. ${totalLineTotal.toFixed(2)}</td>
+        </tr>
+      </tfoot>
     </table>
 
-    <table class="totals-table">
-      <tr>
-        <td>Taxable Amount:</td>
-        <td class="text-right">₹${Number(invoice.subtotal).toFixed(2)}</td>
-      </tr>
-      ${invoice.is_interstate
-      ? `
-      <tr>
-        <td>Integrated Tax (IGST 5%):</td>
-        <td class="text-right">₹${Number(invoice.igst_amount).toFixed(2)}</td>
-      </tr>`
-      : `
-      <tr>
-        <td>Central Tax (CGST 2.5%):</td>
-        <td class="text-right">₹${Number(invoice.cgst_amount).toFixed(2)}</td>
-      </tr>
-      <tr>
-        <td>State Tax (SGST 2.5%):</td>
-        <td class="text-right">₹${Number(invoice.sgst_amount).toFixed(2)}</td>
-      </tr>`
-    }
-      <tr class="grand-total">
-        <td>Total Invoice Value:</td>
-        <td class="text-right">₹${Number(invoice.total_amount).toFixed(2)}</td>
-      </tr>
-    </table>
+    <div class="summary-container">
+      <div class="words-block">
+        <div class="words-title">Amount in Words</div>
+        <div class="words-text">${wordsTotal}</div>
+      </div>
 
-    <div class="words-box">
-      <strong>Amount in Words:</strong> ${wordsTotal}
+      <table class="summary-table">
+        <tr>
+          <td>Taxable Amount:</td>
+          <td class="text-right">Rs. ${totalTaxable.toFixed(2)}</td>
+        </tr>
+        ${orderDiscount > 0 ? `
+        <tr>
+          <td>Discount:</td>
+          <td class="text-right">-Rs. ${orderDiscount.toFixed(2)}</td>
+        </tr>` : ""}
+        ${invoice.is_interstate ? `
+        <tr>
+          <td>Integrated Tax (IGST 5%):</td>
+          <td class="text-right">Rs. ${Number(invoice.igst_amount || totalTax).toFixed(2)}</td>
+        </tr>` : `
+        <tr>
+          <td>Central Tax (CGST 2.5%):</td>
+          <td class="text-right">Rs. ${Number(invoice.cgst_amount || (totalTax / 2)).toFixed(2)}</td>
+        </tr>
+        <tr>
+          <td>State Tax (SGST 2.5%):</td>
+          <td class="text-right">Rs. ${Number(invoice.sgst_amount || (totalTax / 2)).toFixed(2)}</td>
+        </tr>`}
+        ${shippingFee > 0 ? `
+        <tr>
+          <td>Shipping / Delivery Charges:</td>
+          <td class="text-right">Rs. ${shippingFee.toFixed(2)}</td>
+        </tr>` : ""}
+        ${Math.abs(roundOff) >= 0.01 ? `
+        <tr>
+          <td>Round Off:</td>
+          <td class="text-right">${roundOff > 0 ? "+" : ""}Rs. ${roundOff.toFixed(2)}</td>
+        </tr>` : ""}
+        <tr class="grand-total">
+          <td>Total Invoice Value:</td>
+          <td class="text-right">Rs. ${grandTotal.toFixed(2)}</td>
+        </tr>
+      </table>
     </div>
 
-    <div class="footer">
-      This is a computer-generated bill.
+    <div class="invoice-footer">
+      <div>Whether tax is payable under reverse charge: <strong>No</strong></div>
+      <div>This is a computer-generated invoice and does not require a physical signature.</div>
     </div>
   </div>
 </body>

@@ -114,7 +114,7 @@ export async function GET(
     // const schema = await getTenantSchemaForCompany(client, company);
     const { id } = await context.params;
     const { company, schema } = await getTenantSchema(req);
-    console.log("GET Product -Schema:",schema);
+    console.log("GET Product -Schema:", schema);
     const productResult = await client.query(
       `SELECT * FROM "${schema}".products WHERE id = $1`,
       [id]
@@ -139,7 +139,7 @@ export async function GET(
     });
   } catch (error: any) {
     return NextResponse.json(
-      { message:  "Failed to fetch product in get " },
+      { message: "Failed to fetch product in get " },
       { status: 400 }
     );
   } finally {
@@ -198,11 +198,11 @@ export async function PUT(
     }
     const cleanedVariants = Array.isArray(variantsInput)
       ? variantsInput.filter(
-          (variant) =>
-            variant.color_id ||
-            String(variant.size || "").trim() ||
-            String(variant.sku || "").trim()
-        )
+        (variant) =>
+          variant.color_id ||
+          String(variant.size || "").trim() ||
+          String(variant.sku || "").trim()
+      )
       : [];
 
     if (type === "finished_good" && cleanedVariants.length === 0) {
@@ -213,7 +213,7 @@ export async function PUT(
     }
 
     const { company, schema } = await getTenantSchema(req);
-    
+
 
     await client.query("BEGIN");
 
@@ -295,7 +295,7 @@ export async function PUT(
     const existingSkuMap = new Map<string, number>();
     existingVariantsRes.rows.forEach(
       (row: { id: number; sku: string; color_id: number; gender: string; fitting_id: number; size: string; status: string; barcode: string }) => {
-      const sku = String(row.sku || "");
+        const sku = String(row.sku || "");
         existingVariantsById.set(Number(row.id), {
           sku,
           color_id: row.color_id == null ? null : Number(row.color_id),
@@ -305,13 +305,11 @@ export async function PUT(
           status: String(row.status || "draft"),
           barcode: String(row.barcode || ""),
         });
-      if (sku) existingSkuMap.set(sku.toUpperCase(), Number(row.id));
-    }
+        if (sku) existingSkuMap.set(sku.toUpperCase(), Number(row.id));
+      }
     );
 
     const variantsPayload = cleanedVariants;
-    console.log("variantpayloads",variantsPayload);
-    console.log("variantinput",variantsInput);
     const payloadVariantIds: number[] = [];
     const variantIdByIndex: number[] = [];
     const usedSkuKeys = new Set<string>();
@@ -320,7 +318,6 @@ export async function PUT(
 
     for (const row of variantsPayload) {
       let payloadId = Number((row as VariantInput).id);
-      console.log("Variant id",payloadId);
       let isExisting = Number.isFinite(payloadId) && existingVariantsById.has(payloadId);
       const colorId = row.color_id || null;
       const gender = row.gender || null;
@@ -372,11 +369,11 @@ export async function PUT(
         const normalizedSize = size;
         const normalizedSku = inputSku || existingSku;
         console.log({
-    incoming: normalizedColorId,
-    existing: existingVariant.color_id,
-    incomingType: typeof normalizedColorId,
-    existingType: typeof existingVariant.color_id,
-});
+          incoming: normalizedColorId,
+          existing: existingVariant.color_id,
+          incomingType: typeof normalizedColorId,
+          existingType: typeof existingVariant.color_id,
+        });
 
       }
 
@@ -396,8 +393,7 @@ export async function PUT(
         }
         usedBarcodeKeys.add(finalBarcode);
       }
-       console.log("existing",isExisting);
-       
+
       if (isExisting) {
         claimedExistingVariantIds.add(payloadId);
         await client.query(
@@ -420,7 +416,6 @@ export async function PUT(
         );
         payloadVariantIds.push(payloadId);
         variantIdByIndex.push(payloadId);
-        console.log("updated values variants:",variantIdByIndex);
       } else {
         const insertedVariant = await client.query(
           `
@@ -456,7 +451,7 @@ export async function PUT(
         }
         payloadVariantIds.push(newId);
         variantIdByIndex.push(newId);
-        console.log("inserted variants line 359",variantIdByIndex);
+        console.log("inserted variants line 359", variantIdByIndex);
       }
     }
 
@@ -484,7 +479,7 @@ export async function PUT(
 
     for (let index = 0; index < images.length; index += 1) {
       const image = images[index];
-      console.log("image:",image);
+      console.log("image:", image);
       const rawUrl = String(image.image_url || "").trim();
       if (!rawUrl) continue;
 
@@ -513,7 +508,7 @@ export async function PUT(
       const isPrimary = image.is_primary === true || (!primaryAssigned && variantId === null);
       const sortOrder = index + 1;
       const imageRecordId = Number((image as ImageInput).id);
-      console.log("imagerecord id",imageRecordId);
+      console.log("imagerecord id", imageRecordId);
 
       if (Number.isFinite(imageRecordId) && existingImageIds.has(imageRecordId)) {
         await client.query(
@@ -539,7 +534,7 @@ export async function PUT(
           ]
         );
         payloadImageIds.push(imageRecordId);
-        console.log("updated images info 439:",payloadImageIds);
+        console.log("updated images info 439:", payloadImageIds);
       } else {
         const insertedImage = await client.query(
           `
@@ -559,7 +554,7 @@ export async function PUT(
           ]
         );
         payloadImageIds.push(insertedImage.rows[0].id as number);
-        console.log("inserted image info 459:",payloadImageIds);
+        console.log("inserted image info 459:", payloadImageIds);
       }
 
       if (isPrimary) primaryAssigned = true;
@@ -579,21 +574,21 @@ export async function PUT(
     await client.query("COMMIT");
     return NextResponse.json({ message: "Product updated successfully" });
   } catch (error: any) {
-  await client.query("ROLLBACK");
+    await client.query("ROLLBACK");
 
-  console.error("PUT PRODUCT ERROR");
-  console.error(error);
-  console.error(error.message);
-  console.error(error.stack);
+    console.error("PUT PRODUCT ERROR");
+    console.error(error);
+    console.error(error.message);
+    console.error(error.stack);
 
-  return NextResponse.json(
-    {
-      message: error.message,
-      detail: error
-    },
-    { status: 400 }
-  );
-} finally {
+    return NextResponse.json(
+      {
+        message: error.message,
+        detail: error
+      },
+      { status: 400 }
+    );
+  } finally {
     client.release();
   }
 }
@@ -608,7 +603,7 @@ export async function DELETE(
     // const company = req.nextUrl.searchParams.get("company") || "";
 
     const { company, schema } = await getTenantSchema(req);
-    
+
 
     await client.query("BEGIN");
     await client.query(

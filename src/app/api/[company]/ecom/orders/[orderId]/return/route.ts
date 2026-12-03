@@ -3,8 +3,10 @@ import { pool } from "@/lib/db";
 import { getTenantSchemaByCompany } from "@/lib/tenant";
 import { getStorefrontCustomerSession } from "@/lib/storefrontAuth";
 import { requireStaff, staffDisplayName } from "@/lib/apiGuard";
+import { createAndBroadcastReturnRequestedNotification } from "@/lib/orderNotificationService";
 
 interface ReturnItemPayload {
+  itemId?: number | string;
   variantId?: number | string;
   name?: string;
   qty: number;
@@ -14,6 +16,12 @@ interface ReturnItemPayload {
 interface ReturnRequestBody {
   returnReason: string;
   customerNotes?: string;
+  refundMethod?: string;
+  bankDetails?: {
+    accountNumber?: string;
+    ifsc?: string;
+    accountName?: string;
+  };
   items?: ReturnItemPayload[];
 }
 
@@ -36,8 +44,9 @@ export async function POST(
     }
 
     let schema = "";
+    let tenantInfo: any = null;
     try {
-      const tenantInfo = await getTenantSchemaByCompany(company);
+      tenantInfo = await getTenantSchemaByCompany(company);
       schema = tenantInfo.schema;
     } catch {
       return NextResponse.json(
@@ -68,7 +77,7 @@ export async function POST(
       );
     }
 
-    const { returnReason, customerNotes, items: requestedItems } = body;
+    const { returnReason, customerNotes, refundMethod, bankDetails, items: requestedItems } = body;
     if (!returnReason || typeof returnReason !== "string" || !returnReason.trim()) {
       return NextResponse.json(
         { success: false, error: "A valid return reason is required." },
@@ -152,6 +161,7 @@ export async function POST(
 
     // Calculate items to return and refund amount
     let finalReturnItems: Array<{
+      item_id?: number;
       variant_id: number;
       name: string;
       qty: number;
@@ -162,12 +172,16 @@ export async function POST(
     if (requestedItems && Array.isArray(requestedItems) && requestedItems.length > 0) {
       for (const reqItem of requestedItems) {
         const matched = orderItems.find(
-          (oi) => Number(oi.variant_id) === Number(reqItem.variantId) || oi.product_name === reqItem.name
+          (oi) =>
+            (reqItem.itemId && Number(oi.id) === Number(reqItem.itemId)) ||
+            (reqItem.variantId && Number(oi.variant_id) === Number(reqItem.variantId)) ||
+            (reqItem.name && oi.product_name.toLowerCase() === reqItem.name.toLowerCase())
         );
         if (matched) {
           const qty = Math.min(Number(reqItem.qty) || 1, Number(matched.qty));
           const unitRate = Number(matched.rate || 0);
           finalReturnItems.push({
+            item_id: Number(matched.id),
             variant_id: Number(matched.variant_id || 0),
             name: matched.product_name,
             qty,
@@ -181,6 +195,7 @@ export async function POST(
     if (finalReturnItems.length === 0) {
       // Default to returning all items in the order
       finalReturnItems = orderItems.map((oi) => ({
+        item_id: Number(oi.id),
         variant_id: Number(oi.variant_id || 0),
         name: oi.product_name,
         qty: Number(oi.qty),
@@ -198,6 +213,15 @@ export async function POST(
       ? `Staff: ${staffDisplayName(staffSession)}`
       : `Customer #${customerSession?.customerId || order.customer_id}`;
 
+    // Construct enriched customer notes with refund method & bank details
+    let enrichedNotes = customerNotes?.trim() || "";
+    if (refundMethod) {
+      enrichedNotes += (enrichedNotes ? "\n" : "") + `Preferred Refund: ${refundMethod}`;
+    }
+    if (bankDetails && (bankDetails.accountNumber || bankDetails.ifsc)) {
+      enrichedNotes += `\nBank Details: Name: ${bankDetails.accountName || "N/A"}, A/C: ${bankDetails.accountNumber || "N/A"}, IFSC: ${bankDetails.ifsc || "N/A"}`;
+    }
+
     // Insert return request
     const returnInsertRes = await client.query(
       `INSERT INTO "${schema}".order_returns (
@@ -210,7 +234,7 @@ export async function POST(
         orderId,
         order.customer_id || null,
         returnReason.trim(),
-        customerNotes?.trim() || null,
+        enrichedNotes || null,
         finalRefundAmount,
         JSON.stringify(finalReturnItems),
       ]
@@ -222,7 +246,7 @@ export async function POST(
     await client.query(
       `INSERT INTO "${schema}".order_notes (company_id, order_id, author_name, author_type, content, is_customer_visible, created_at)
        SELECT company_id, id, $1, $2,
-              'Return request submitted. Reason: ' || $3 || '. Refund amount estimated: ₹' || $4,
+              'Return request submitted. Reason: ' || $3 || '. Refund amount estimated: Rs. ' || $4,
               true, NOW()
        FROM "${schema}".online_orders
        WHERE id = $5`,
@@ -250,6 +274,23 @@ export async function POST(
 
     await client.query("COMMIT");
     inTransaction = false;
+
+    // Persist return notification in DB and emit real-time socket events
+    await createAndBroadcastReturnRequestedNotification(
+      pool,
+      schema,
+      (tenantInfo as any)?.companyId ? Number((tenantInfo as any).companyId) : 0,
+      company,
+      {
+        orderId,
+        orderNo: order.order_no,
+        returnId: createdReturn.id,
+        itemCount: finalReturnItems.length,
+        reason: returnReason.trim(),
+        refundAmount: finalRefundAmount,
+        customerName: (customerSession as any)?.name || (customerSession as any)?.customerName || undefined,
+      }
+    );
 
     return NextResponse.json({
       success: true,
@@ -288,8 +329,9 @@ export async function GET(
     }
 
     let schema = "";
+    let tenantInfo: any = null;
     try {
-      const tenantInfo = await getTenantSchemaByCompany(company);
+      tenantInfo = await getTenantSchemaByCompany(company);
       schema = tenantInfo.schema;
     } catch {
       return NextResponse.json(

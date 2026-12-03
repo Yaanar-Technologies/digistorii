@@ -124,15 +124,29 @@ app.prepare().then(async () => {
     const userId = session && (session.user_id ?? session.id);
     if (!userId) return nextMiddleware(new Error("Unauthorized"));
     socket.data.userId = Number(userId);
+    socket.data.companyId = session.company_id ? Number(session.company_id) : null;
+    socket.data.companyName = session.company_name || null;
     nextMiddleware();
   });
 
   io.on("connection", (socket) => {
     socket.join(`user:${socket.data.userId}`);
+    if (socket.data.companyId) {
+      socket.join(`company:${socket.data.companyId}`);
+    }
+    if (socket.data.companyName) {
+      socket.join(`company:${String(socket.data.companyName).toLowerCase().trim()}`);
+    }
 
     socket.on("join_user_room", () => {
       // Kept for older clients; the room is already joined from the verified session.
       socket.join(`user:${socket.data.userId}`);
+    });
+
+    socket.on("join_company", (company) => {
+      if (company && typeof company === "string") {
+        socket.join(`company:${company.toLowerCase().trim()}`);
+      }
     });
   });
 

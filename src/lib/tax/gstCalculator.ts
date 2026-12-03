@@ -16,9 +16,14 @@ export interface GstSplitResult {
 export interface ItemGstBreakdown {
   variantId: number;
   productName: string;
+  sku?: string;
+  color?: string | null;
+  size?: string | null;
   hsnCode?: string;
   qty: number;
   rate: number;
+  grossRate?: number;
+  discount?: number;
   taxableValue: number;
   taxRatePercent: number;
   cgstAmount: number;

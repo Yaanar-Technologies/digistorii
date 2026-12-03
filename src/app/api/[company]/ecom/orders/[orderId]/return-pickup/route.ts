@@ -75,7 +75,7 @@ export async function POST(
       `SELECT
          o.id, o.order_no, o.order_status, o.customer_id,
          ca.recipient_name, ca.address_line1, ca.address_line2, ca.city, ca.state, ca.pincode, ca.country,
-         COALESCE(ca.phone, c.phone, '0000000000') AS phone,
+         COALESCE(c.phone, '0000000000') AS phone,
          COALESCE(c.email, 'order@storefront.local') AS email
        FROM "${schema}".online_orders o
        LEFT JOIN "${schema}".customers c ON c.id = o.customer_id

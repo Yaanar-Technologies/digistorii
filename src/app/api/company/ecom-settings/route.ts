@@ -3,14 +3,16 @@ import { pool } from "@/lib/db";
 import { getTenantSchema } from "@/lib/tenant";
 import { encryptSecret } from "@/lib/cryptoHelper";
 import { ensureLogisticsSchema } from "@/lib/logisticsSchema";
+import { ensurePaymentsSchema } from "@/lib/paymentsSchema";
 
 export async function GET(req: NextRequest) {
   const client = await pool.connect();
   try {
     const { schema, companyId } = await getTenantSchema(req);
 
-    // Ensure logistics columns exist on schema
+    // Ensure logistics & payments columns/tables exist on schema
     await ensureLogisticsSchema(client, schema);
+    await ensurePaymentsSchema(client, schema);
 
     // Fetch ecom settings
     const result = await client.query(
@@ -96,8 +98,9 @@ export async function POST(req: NextRequest) {
     const { schema, companyId } = await getTenantSchema(req);
     const body = await req.json();
 
-    // Ensure logistics columns exist on schema
+    // Ensure logistics & payments columns/tables exist on schema
     await ensureLogisticsSchema(client, schema);
+    await ensurePaymentsSchema(client, schema);
 
     const {
       payment_mode,

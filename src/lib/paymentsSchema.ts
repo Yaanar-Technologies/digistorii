@@ -90,9 +90,10 @@ export async function ensurePaymentsSchema(client: Queryable, schema: string): P
       ON "${schema}".admin_operational_alerts(is_resolved, severity);
   `);
 
+
   // 7. Statutory Tax Invoices (GST Compliant)
   await client.query(`
-    CREATE TABLE IF NOT EXISTS "${schema}".tax_invoices (
+     CREATE TABLE IF NOT EXISTS "${schema}".tax_invoices(
       id SERIAL PRIMARY KEY,
       company_id INT,
       order_id BIGINT NOT NULL UNIQUE REFERENCES "${schema}".online_orders(id) ON DELETE CASCADE,

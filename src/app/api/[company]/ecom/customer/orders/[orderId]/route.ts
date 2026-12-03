@@ -20,7 +20,7 @@ export async function GET(
   const session = await getStorefrontCustomerSession(req, company);
   if (!session?.customerId) {
     return NextResponse.json(
-      { success: false, error: "Unauthorized: sign in required." },
+      { success: false, error: "Unauthorized: sign in required. cuat" },
       { status: 401 }
     );
   }

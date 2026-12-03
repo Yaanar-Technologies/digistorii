@@ -1,6 +1,8 @@
 import { PoolClient } from "pg";
 import { ensureCurrenciesSeeded } from "./currencySeed";
 import { ensureTenantLookupDataSeeded } from "./tenantLookupSeed";
+import { ensureLogisticsSchema } from "./logisticsSchema";
+import { ensurePaymentsSchema } from "./paymentsSchema";
 
 export async function createCompanySchema(
   client: PoolClient,
@@ -1500,4 +1502,8 @@ export async function createEcomSchema(
     CREATE INDEX IF NOT EXISTS idx_order_notes_order
       ON "${schema}".order_notes(order_id, created_at);
   `);
+
+  // 19. Ensure logistics and payments schemas (order_returns, shipping_zones, payment_webhook_events, payment_refunds, admin_operational_alerts, tax_invoices, credit_notes, etc.)
+  await ensureLogisticsSchema(client, schema);
+  await ensurePaymentsSchema(client, schema);
 }

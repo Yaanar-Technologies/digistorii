@@ -8,6 +8,8 @@ import { autoFulfillOrder } from "@/lib/fulfillment/autoFulfill";
 import { applySalesRowCalculation, calculateSalesTotals } from "@/lib/pricing/salesCalculations";
 import { transitionOrderStatus } from "@/lib/orderStateMachine";
 import { RESERVATION_TTL_MINUTES } from "@/lib/reservationCleanup";
+import { emitOrderConfirmed } from "@/lib/socketEmitter";
+import { createAndBroadcastOrderConfirmedNotification } from "@/lib/orderNotificationService";
 
 type PaymentMethod = "upi" | "card" | "netbanking" | "wallet" | "cod";
 
@@ -788,6 +790,14 @@ export async function POST(
 
       await client.query("COMMIT");
       inTransaction = false;
+
+      // Persist notification in database and broadcast for new confirmed COD order
+      await createAndBroadcastOrderConfirmedNotification(pool, schema, companyId || 0, companyName, {
+        orderId: orderId,
+        orderNo: orderRow.order_no,
+        totalAmount: Number(orderRow.total_amount),
+        customerName: (customerSession as any)?.name || (customerSession as any)?.customerName || undefined,
+      });
 
       return NextResponse.json({
         success: true,

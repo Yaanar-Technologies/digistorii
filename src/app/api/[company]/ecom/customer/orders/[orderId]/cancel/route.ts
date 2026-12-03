@@ -21,7 +21,7 @@ export async function POST(
   const session = await getStorefrontCustomerSession(req, company);
   if (!session?.customerId) {
     return NextResponse.json(
-      { success: false, error: "Unauthorized: sign in required." },
+      { success: false, error: "Unauthorized: sign in required.can" },
       { status: 401 }
     );
   }
@@ -92,7 +92,7 @@ export async function POST(
       `DELETE FROM "${schema}".stock_reservations
        WHERE ref_type = 'online_order' AND ref_id = $1`,
       [orderId]
-    ).catch(() => {});
+    ).catch(() => { });
 
     await client.query("COMMIT");
 
@@ -103,7 +103,7 @@ export async function POST(
       orderStatus: "cancelled",
     });
   } catch (err: any) {
-    await client.query("ROLLBACK").catch(() => {});
+    await client.query("ROLLBACK").catch(() => { });
     console.error("[Customer Order Cancel API] Error:", err);
     return NextResponse.json(
       { success: false, error: err.message || "Failed to cancel order." },

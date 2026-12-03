@@ -28,12 +28,29 @@ export async function PATCH(
       return NextResponse.json({ success: false, error: "Forbidden: Company mismatch" }, { status: 403 });
     }
 
-    const res = await pool.query(`
+    // Try marking by notification_id first, fallback to order_id or order_no in metadata
+    let res = await pool.query(`
       UPDATE "${schema}".notification_recipients
       SET is_read = true, read_at = NOW()
-      WHERE notification_id = $1 AND user_id = $2
+      WHERE notification_id::text = $1 AND user_id = $2
       RETURNING id
     `, [id, userId]);
+
+    if (res.rowCount === 0) {
+      res = await pool.query(`
+        UPDATE "${schema}".notification_recipients
+        SET is_read = true, read_at = NOW()
+        WHERE user_id = $2
+          AND notification_id IN (
+            SELECT id FROM "${schema}".notifications
+            WHERE id::text = $1 
+               OR (metadata->>'order_id') = $1
+               OR (metadata->>'order_no') = $1
+               OR (metadata->>'return_id') = $1
+          )
+        RETURNING id
+      `, [id, userId]);
+    }
 
     if (res.rowCount === 0) {
       return NextResponse.json({ success: false, error: "Notification not found" }, { status: 404 });

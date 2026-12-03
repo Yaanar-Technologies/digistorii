@@ -42,7 +42,7 @@ export async function getTenantSchemaByCompany(company: string) {
   }
 
   const res = await pool.query(
-    `SELECT schema_name
+    `SELECT id, schema_name
      FROM public.companies
      WHERE subdomain_url = $1`,
     [company]
@@ -54,7 +54,8 @@ export async function getTenantSchemaByCompany(company: string) {
 
   return {
     company,
-    schema: res.rows[0].schema_name
+    schema: res.rows[0].schema_name,
+    companyId: Number(res.rows[0].id)
   };
 }
 export function normalizeSku(value: string): string {

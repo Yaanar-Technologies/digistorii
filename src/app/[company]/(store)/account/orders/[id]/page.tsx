@@ -41,6 +41,43 @@ export default function OrderDetailPage() {
   const [bankDetails, setBankDetails] = useState({ accountNumber: "", ifsc: "", accountName: "" });
   const [submittingReturn, setSubmittingReturn] = useState(false);
   const [returnMessage, setReturnMessage] = useState<string | null>(null);
+  const [selectedReturnItems, setSelectedReturnItems] = useState<Record<number, { selected: boolean; qty: number }>>({});
+
+  const openReturnModal = () => {
+    const initialSelection: Record<number, { selected: boolean; qty: number }> = {};
+    (order?.items || []).forEach((item: any) => {
+      initialSelection[item.id] = { selected: true, qty: Number(item.qty) || 1 };
+    });
+    setSelectedReturnItems(initialSelection);
+    setReturnReason("");
+    setReturnNotes("");
+    setReturnMessage(null);
+    setIsReturnOpen(true);
+  };
+
+  const toggleItemSelection = (itemId: number, defaultQty: number) => {
+    setSelectedReturnItems((prev) => {
+      const current = prev[itemId];
+      const nextSelected = !current?.selected;
+      return {
+        ...prev,
+        [itemId]: {
+          selected: nextSelected,
+          qty: current?.qty || defaultQty || 1,
+        },
+      };
+    });
+  };
+
+  const updateItemQty = (itemId: number, qty: number) => {
+    setSelectedReturnItems((prev) => ({
+      ...prev,
+      [itemId]: {
+        selected: prev[itemId]?.selected ?? true,
+        qty: Math.max(1, qty),
+      },
+    }));
+  };
 
   const fetchOrderDetail = async () => {
     setLoading(true);
@@ -99,24 +136,50 @@ export default function OrderDetailPage() {
     }
   };
 
+  const selectedReturnItemsList = (order?.items || []).filter(
+    (item: any) => selectedReturnItems[item.id]?.selected
+  );
+
+  const calculatedRefundPreview = selectedReturnItemsList.reduce((acc: number, item: any) => {
+    const qty = selectedReturnItems[item.id]?.qty || 1;
+    return acc + (Number(item.rate) || 0) * qty;
+  }, 0);
+
   const handleRequestReturn = async () => {
     if (!returnReason.trim()) return;
+
+    const itemsPayload = selectedReturnItemsList.map((item: any) => ({
+      itemId: item.id,
+      variantId: item.variant_id,
+      name: item.product_name,
+      qty: selectedReturnItems[item.id]?.qty || 1,
+      price: Number(item.rate) || 0,
+    }));
+
+    if (itemsPayload.length === 0) {
+      setReturnMessage("Please select at least one item to return.");
+      return;
+    }
+
     setSubmittingReturn(true);
     setReturnMessage(null);
     try {
-      const res = await fetch(`/api/${company}/ecom/orders/return`, {
+      const res = await fetch(`/api/${company}/ecom/orders/${order.id}/return`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          orderId: Number(orderId),
+          orderId: Number(order.id),
           returnReason,
           customerNotes: returnNotes,
           refundMethod,
           bankDetails: refundMethod === "bank_transfer" ? bankDetails : undefined,
+          items: itemsPayload,
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || "Failed to submit return request");
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `Failed to submit return request (${res.status})`);
+      }
       setReturnMessage("Your return request has been submitted. Our team will review and schedule reverse pickup.");
       setIsReturnOpen(false);
       fetchOrderDetail();
@@ -166,13 +229,7 @@ export default function OrderDetailPage() {
     <div className="space-y-6">
       {/* Top Bar Navigation */}
       <div className="flex items-center justify-between">
-        <Link
-          href={`/${company}/account/orders`}
-          className="inline-flex items-center gap-2 text-xs font-semibold text-slate-600 hover:text-slate-900 transition-colors"
-        >
-          <ArrowLeftIcon className="h-4 w-4" />
-          <span>Back to Orders</span>
-        </Link>
+
 
         <a
           href={`/api/${company}/ecom/orders/${order.invoice_token || order.order_no || order.id}/invoice`}
@@ -215,21 +272,21 @@ export default function OrderDetailPage() {
           </div>
 
           <div className="flex items-center gap-2">
-            {canCancel && (
+            {/* {canCancel && (
               <button
                 onClick={() => setIsCancelOpen(true)}
                 className="px-3 py-1.5 rounded-xl border border-rose-200 text-rose-700 bg-rose-50 hover:bg-rose-100 text-xs font-semibold transition-colors cursor-pointer"
               >
                 Cancel Order
               </button>
-            )}
+            )} */}
 
             {canReturn && (
               <button
-                onClick={() => setIsReturnOpen(true)}
+                onClick={openReturnModal}
                 className="px-3 py-1.5 rounded-xl border border-indigo-200 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold transition-colors cursor-pointer"
               >
-                Request Return / Exchange
+                Request Return
               </button>
             )}
           </div>
@@ -246,13 +303,12 @@ export default function OrderDetailPage() {
                 return (
                   <div
                     key={step.key}
-                    className={`p-3 rounded-xl border text-center transition-all ${
-                      isCurrent
-                        ? "bg-indigo-50 border-indigo-300 font-bold text-indigo-900 shadow-2xs"
-                        : isPassed
+                    className={`p-3 rounded-xl border text-center transition-all ${isCurrent
+                      ? "bg-indigo-50 border-indigo-300 font-bold text-indigo-900 shadow-2xs"
+                      : isPassed
                         ? "bg-slate-50 border-slate-200 text-slate-700 font-semibold"
                         : "bg-white border-slate-100 text-slate-400"
-                    }`}
+                      }`}
                   >
                     <div className="h-6 w-6 rounded-full mx-auto flex items-center justify-center text-2xs font-bold mb-1.5">
                       {isPassed ? (
@@ -400,11 +456,76 @@ export default function OrderDetailPage() {
       {/* Return Request Modal */}
       {isReturnOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 shadow-xl space-y-4">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto">
             <h3 className="text-base font-bold text-slate-900">Request Return for #{order.order_no}</h3>
             <p className="text-xs text-slate-500">
-              Returns are accepted within the 7-day policy window for unworn items with original tags.
+              Select the item(s) and quantity you wish to return. Returns are accepted within the policy window for unworn items with original tags.
             </p>
+
+            {/* Item Selection List */}
+            <div className="space-y-2">
+              <label className="text-2xs font-bold text-slate-700 uppercase">Select Items to Return</label>
+              <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-56 overflow-y-auto p-2 bg-slate-50/50">
+                {(order.items || []).map((item: any) => {
+                  const selection = selectedReturnItems[item.id] || { selected: false, qty: 1 };
+                  const maxQty = Number(item.qty) || 1;
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-2.5 rounded-lg flex items-center gap-3 transition-colors ${selection.selected ? "bg-white shadow-2xs border border-indigo-100" : "opacity-60"
+                        }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selection.selected}
+                        onChange={() => toggleItemSelection(item.id, maxQty)}
+                        className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 truncate">
+                          {item.product_name}
+                        </div>
+                        <div className="text-2xs text-slate-400">
+                          Unit Price: {formatPrice(Number(item.rate || 0))} {item.size ? `| Size: ${item.size}` : ""}
+                        </div>
+                      </div>
+
+                      {/* Quantity Selector */}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <label className="text-2xs text-slate-500">Qty:</label>
+                        {maxQty > 1 ? (
+                          <select
+                            disabled={!selection.selected}
+                            value={selection.qty}
+                            onChange={(e) => updateItemQty(item.id, Number(e.target.value))}
+                            className="px-2 py-1 rounded-md border border-slate-200 text-xs bg-white disabled:opacity-50"
+                          >
+                            {Array.from({ length: maxQty }, (_, i) => i + 1).map((q) => (
+                              <option key={q} value={q}>
+                                {q}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="text-xs font-semibold px-2 py-1 bg-slate-100 rounded text-slate-700">1</span>
+                        )}
+                        <span className="text-xs font-bold text-slate-800 font-mono pl-1 min-w-[60px] text-right">
+                          {formatPrice((Number(item.rate) || 0) * (selection.selected ? selection.qty : 0))}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Estimated Refund Preview */}
+            <div className="flex items-center justify-between p-3 rounded-xl bg-indigo-50/70 border border-indigo-100">
+              <span className="text-xs font-semibold text-indigo-900">Estimated Refund Amount:</span>
+              <span className="text-sm font-bold text-indigo-700 font-mono">
+                {formatPrice(calculatedRefundPreview)}
+              </span>
+            </div>
 
             <div className="space-y-3">
               <div>
@@ -418,7 +539,9 @@ export default function OrderDetailPage() {
                   <option value="Size or fit issue">Size or fit issue</option>
                   <option value="Defective or damaged fabric">Defective or damaged fabric</option>
                   <option value="Color mismatch from website">Color mismatch from website</option>
-                  <option value="Received wrong saree item">Received wrong saree item</option>
+                  <option value="Received wrong item">Received wrong item</option>
+                  <option value="Item quality not as expected">Item quality not as expected</option>
+                  <option value="Other">Other</option>
                 </select>
               </div>
 
@@ -480,11 +603,11 @@ export default function OrderDetailPage() {
                 Cancel
               </button>
               <button
-                disabled={!returnReason || submittingReturn}
+                disabled={!returnReason || selectedReturnItemsList.length === 0 || submittingReturn}
                 onClick={handleRequestReturn}
                 className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50"
               >
-                {submittingReturn ? "Submitting..." : "Submit Return Request"}
+                {submittingReturn ? "Submitting..." : `Submit Return (${selectedReturnItemsList.length} items)`}
               </button>
             </div>
           </div>

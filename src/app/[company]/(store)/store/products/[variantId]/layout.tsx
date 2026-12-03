@@ -5,10 +5,7 @@ import { generateProductJsonLd } from "@/lib/seo";
 
 interface ProductDetailLayoutProps {
   children: React.ReactNode;
-  params: Promise<{
-    company: string;
-    variantId: string;
-  }>;
+  params: Promise<any>;
 }
 
 async function getProductSeoData(companySlug: string, variantIdStr: string) {

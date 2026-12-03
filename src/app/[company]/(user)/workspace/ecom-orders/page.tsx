@@ -171,6 +171,17 @@ export default function EcomOrdersListPage() {
 
   useEffect(() => {
     fetchOrders();
+
+    const handleOrderEvent = () => {
+      fetchOrders();
+    };
+
+    window.addEventListener("order:confirmed", handleOrderEvent);
+    window.addEventListener("order:return_requested", handleOrderEvent);
+    return () => {
+      window.removeEventListener("order:confirmed", handleOrderEvent);
+      window.removeEventListener("order:return_requested", handleOrderEvent);
+    };
   }, [fetchOrders]);
 
   const handleChipClick = (statusKey: string) => {

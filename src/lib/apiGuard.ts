@@ -27,7 +27,7 @@ export async function requireStaff(
     req.cookies.get(STAFF_COOKIE_NAME)?.value,
     "staff"
   );
-  if (!staff) return deny(401, "Unauthorized: sign in required.");
+  if (!staff) return deny(401, "Unauthorized: sign in required.apig");
   if (!slug || String(staff.company_name || "").trim().toLowerCase() !== slug) {
     return deny(403, "Forbidden: company mismatch.");
   }

@@ -177,7 +177,21 @@ export default function OrderDetailPage({
 
   useEffect(() => {
     fetchOrderDetail();
-  }, [fetchOrderDetail]);
+
+    const handleOrderEvent = (e: any) => {
+      const eventOrderId = e?.detail?.orderId;
+      if (!eventOrderId || String(eventOrderId) === String(orderId)) {
+        fetchOrderDetail();
+      }
+    };
+
+    window.addEventListener("order:confirmed", handleOrderEvent);
+    window.addEventListener("order:return_requested", handleOrderEvent);
+    return () => {
+      window.removeEventListener("order:confirmed", handleOrderEvent);
+      window.removeEventListener("order:return_requested", handleOrderEvent);
+    };
+  }, [fetchOrderDetail, orderId]);
 
   // Copy AWB Number Helper
   const handleCopyAwb = (awb: string) => {

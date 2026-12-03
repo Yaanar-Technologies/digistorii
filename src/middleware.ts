@@ -42,7 +42,7 @@ function getInternalOrigin(req: NextRequest): string {
 }
 
 const PUBLIC_API_EXACT = ["/api/company"];
-const PUBLIC_COMPANY_API = /^\/api\/[^/]+\/(ecom\/(checkout|payment|webhooks|support|customer|orders\/[^/]+\/(customer-cancel|invoice))|storefront)(\/|$)/;
+const PUBLIC_COMPANY_API = /^\/api\/[^/]+\/(ecom\/(checkout|payment|webhooks|support|customer|orders\/(return|[^/]+\/(return|customer-cancel|invoice)))|storefront)(\/|$)/;
 const COMPANY_SCOPED_API = /^\/api\/([^/]+)\/(ecom|admin|upload)(\/|$)/;
 // Lookups the onboarding wizard needs before the owner has a staff session.
 const ONBOARDING_API_PREFIXES = ["/api/currencies", "/api/user-responsibilities", "/api/locations", "/api/warehouses"];
@@ -118,7 +118,7 @@ async function handleApi(req: NextRequest) {
     );
     company = onboarding?.company ? String(onboarding.company).toLowerCase() : "";
   }
-  if (!company) return jsonError(401, "Unauthorized: sign in required.");
+  if (!company) return jsonError(401, "Unauthorized: sign in required mid.");
 
   // Skip non-company static utility routes from company mismatch check
   const NON_COMPANY_API_ROUTES = ["image-master", "image-master-v2", "pricing"];

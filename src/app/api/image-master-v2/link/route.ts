@@ -50,7 +50,7 @@ function findBestVariantMatch(
   const stem = stripExtension(filename);
   if (!stem) return null;
 
-  const stemLower = stem.toLowerCase();
+  const stemLower = stem.toLowerCase().replace(/_/g, "-");
   const stemNoSuffixLower = stripVariantImageSuffix(stem).toLowerCase();
 
   // 1. Exact barcode match
@@ -160,7 +160,7 @@ export async function GET(req: NextRequest) {
 
     const imagesQuery = filterIds.length
       ? client.query<UnlinkedImageRow>(
-          `
+        `
             SELECT im.id, im.filename, im.file_path
             FROM "${schema}".image_master im
             WHERE im.id = ANY($1::int[])
@@ -169,10 +169,10 @@ export async function GET(req: NextRequest) {
               )
             ORDER BY im.id ASC
           `,
-          [filterIds]
-        )
+        [filterIds]
+      )
       : client.query<UnlinkedImageRow>(
-          `
+        `
             SELECT im.id, im.filename, im.file_path
             FROM "${schema}".image_master im
             WHERE NOT EXISTS (
@@ -180,7 +180,7 @@ export async function GET(req: NextRequest) {
             )
             ORDER BY im.id ASC
           `
-        );
+      );
 
     const variantsQuery = client.query<VariantCandidate>(
       `
@@ -423,7 +423,7 @@ export async function POST(req: NextRequest) {
       skipped_count: skippedCount,
     });
   } catch (error: any) {
-    await client.query("ROLLBACK").catch(() => {});
+    await client.query("ROLLBACK").catch(() => { });
     return NextResponse.json(
       { success: false, message: error?.message || "Failed to link images" },
       { status: 400 }

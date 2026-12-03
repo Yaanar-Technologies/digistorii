@@ -168,7 +168,7 @@ class OrderStateMachine {
 
     // 1. Row-level lock on the online_orders row
     const orderRes = await client.query(
-      `SELECT id, order_no, order_status, payment_status, payment_method, delivery_status, total_amount
+      `SELECT id, order_no, company_id, customer_id, order_status, payment_status, payment_method, delivery_status, total_amount
        FROM "${schema}".online_orders
        WHERE id = $1
        FOR UPDATE`,
@@ -235,6 +235,28 @@ class OrderStateMachine {
        VALUES ($1, 'order', $2, $3, $4, $5, NOW())`,
       [orderId, fromStatus, targetStatus, opts.changedBy, opts.note || null]
     );
+
+    // 7. Persist notification and emit real-time alerts on order confirmation
+    if (targetStatus === "confirmed") {
+      try {
+        const compRes = await client.query(
+          `SELECT c.id as company_id, c.subdomain_url FROM public.companies c
+           WHERE c.schema_name = $1 OR c.id = (SELECT company_id FROM "${schema}".online_orders WHERE id = $2)
+           LIMIT 1`,
+          [schema, orderId]
+        );
+        const compId = compRes.rows[0]?.company_id || order.company_id || 0;
+        const compName = compRes.rows[0]?.subdomain_url || schema.replace(/^tenant_/, "");
+        const { createAndBroadcastOrderConfirmedNotification } = await import("./orderNotificationService");
+        await createAndBroadcastOrderConfirmedNotification(client, schema, compId, compName, {
+          orderId,
+          orderNo: order.order_no,
+          totalAmount: order.total_amount,
+        });
+      } catch (emitErr) {
+        console.error("[OrderStateMachine] Failed to persist/emit order confirmed notification:", emitErr);
+      }
+    }
   }
 
   /**

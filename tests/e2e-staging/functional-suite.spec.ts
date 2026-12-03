@@ -260,7 +260,7 @@ test.describe("DigiStorii Staging Functional E2E Suite", () => {
       const buffer = await tplRes.body();
 
       const workbook = new ExcelJS.Workbook();
-      await workbook.xlsx.load(buffer);
+      await workbook.xlsx.load(buffer as any);
       const sheet = workbook.getWorksheet(1);
       const headers: string[] = [];
       sheet?.getRow(1).eachCell((cell) => {

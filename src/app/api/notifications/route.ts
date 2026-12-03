@@ -29,6 +29,35 @@ export async function GET(req: NextRequest) {
     const limit = Math.max(1, Math.min(100, Number(searchParams.get("limit") || 20)));
     const offset = (page - 1) * limit;
 
+    // 1. Auto-backfill: Ensure all notifications in tenant schema have a recipient row for this staff user
+    try {
+      await pool.query(
+        `INSERT INTO "${schema}".notification_recipients (notification_id, user_id, is_read, created_at)
+         SELECT n.id, $1, false, n.created_at
+         FROM "${schema}".notifications n
+         WHERE NOT EXISTS (
+           SELECT 1 FROM "${schema}".notification_recipients nr
+           WHERE nr.notification_id = n.id AND nr.user_id = $1
+         )
+         ON CONFLICT (notification_id, user_id) DO NOTHING`,
+        [userId]
+      );
+    } catch (backfillErr) {
+      console.warn("Notification recipient auto-sync warning:", backfillErr);
+    }
+
+    // 2. Sanitize any UTF-8 currency symbols to prevent WIN1252 client encoding crashes
+    try {
+      await pool.query(
+        `UPDATE "${schema}".notifications
+         SET message = replace(replace(message, '₹', 'Rs. '), ' ', ' '),
+             title = replace(replace(title, '₹', 'Rs. '), ' ', ' ')
+         WHERE message LIKE '%₹%' OR title LIKE '%₹%'`
+      );
+    } catch {
+      // Ignore
+    }
+
     let query = `
       SELECT 
         n.id, n.type, n.title, n.message, n.metadata, n.created_at,
@@ -83,8 +112,8 @@ export async function GET(req: NextRequest) {
 // Mark all as read
 export async function PATCH(req: NextRequest) {
   try {
-    const userId = getUserId(req);
-    if (!userId) {
+    const { userId, session } = await getUserId(req);
+    if (!userId || !session) {
       return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
     }
 
