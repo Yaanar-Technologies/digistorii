@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { pool } from "@/lib/db";
 import { getTenantSchema } from "@/lib/tenant";
+import { loadVariantPriceAnalysis } from "@/lib/variantPriceAnalysis";
 
 export async function GET(
   req: NextRequest,
@@ -112,6 +113,7 @@ export async function GET(
     const posPrice = Number(pricingRaw.final_selling_price ?? pricingRaw.unit_price ?? 0);
     const ecomPrice = Number(pricingRaw.ecom_price ?? posPrice);
     const profitMargin = posPrice > 0 ? ((posPrice - costPrice) / posPrice) * 100 : 0;
+    const priceAnalysis = (await loadVariantPriceAnalysis(pool, schema, [variantId])).get(variantId) || null;
 
     // Active discounts
     const discountsQuery = `
@@ -410,7 +412,9 @@ export async function GET(
           pos_selling_price: posPrice,
           ecom_selling_price: ecomPrice,
           profit_margin_percent: Math.round(profitMargin * 100) / 100,
-          active_discounts: activeDiscounts
+          active_discounts: activeDiscounts,
+          // Average landed cost (GRN-weighted) and old vs new price with margins (excl. GST)
+          analysis: priceAnalysis
         },
         po_history: poRes.rows.map((po) => ({
           po_id: po.po_id,

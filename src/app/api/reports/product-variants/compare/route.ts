@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { pool } from "@/lib/db";
 import { getTenantSchema } from "@/lib/tenant";
+import { loadVariantPriceAnalysis } from "@/lib/variantPriceAnalysis";
 
 export async function GET(req: NextRequest) {
   try {
@@ -164,6 +165,11 @@ export async function GET(req: NextRequest) {
     `;
 
     const result = await pool.query(query, [variantIds]);
+    const priceAnalysis = await loadVariantPriceAnalysis(
+      pool,
+      schema,
+      result.rows.map((row) => Number(row.variant_id))
+    );
 
     const formattedData = result.rows.map((row) => {
       const cost = Number(row.last_purchase_cost || 0);
@@ -206,7 +212,15 @@ export async function GET(req: NextRequest) {
         ecom_revenue: ecomRev,
         total_sold_qty: totalQty,
         total_revenue: totalRev,
-        ecom_repeat_buyer_rate: repeatBuyerRate
+        ecom_repeat_buyer_rate: repeatBuyerRate,
+        // Average landed cost and old vs new price (margins excl. GST)
+        avg_landed_cost: priceAnalysis.get(Number(row.variant_id))?.avg_landed_cost ?? null,
+        avg_landed_margin_percent: priceAnalysis.get(Number(row.variant_id))?.avg_landed_margin_percent ?? null,
+        old_selling_price: priceAnalysis.get(Number(row.variant_id))?.previous?.final_selling_price ?? null,
+        new_selling_price: priceAnalysis.get(Number(row.variant_id))?.current?.final_selling_price ?? null,
+        old_margin_percent: priceAnalysis.get(Number(row.variant_id))?.previous?.margin_percent ?? null,
+        new_margin_percent: priceAnalysis.get(Number(row.variant_id))?.current?.margin_percent ?? null,
+        price_changed_on: priceAnalysis.get(Number(row.variant_id))?.previous?.changed_on ?? null
       };
     });
 

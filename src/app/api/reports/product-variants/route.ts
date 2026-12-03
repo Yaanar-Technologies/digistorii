@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { pool } from "@/lib/db";
 import { getTenantSchema } from "@/lib/tenant";
+import { loadVariantPriceAnalysis } from "@/lib/variantPriceAnalysis";
 
 export async function GET(req: NextRequest) {
   try {
@@ -124,9 +125,34 @@ export async function GET(req: NextRequest) {
     params.push(limit, offset);
     const dataResult = await pool.query(dataSql, params);
 
+    // Average landed cost and old vs new price per variant (from GRNs and price history)
+    const priceAnalysis = await loadVariantPriceAnalysis(
+      pool,
+      schema,
+      dataResult.rows.map((row) => Number(row.variant_id))
+    );
+    const rows = dataResult.rows.map((row) => {
+      const a = priceAnalysis.get(Number(row.variant_id));
+      return {
+        ...row,
+        avg_landed_cost: a?.avg_landed_cost ?? null,
+        avg_landed_basis: a?.avg_landed_basis ?? null,
+        avg_landed_margin_percent: a?.avg_landed_margin_percent ?? null,
+        new_landed_price: a?.current?.landed_price ?? null,
+        new_selling_price: a?.current?.final_selling_price ?? null,
+        new_margin_percent: a?.current?.margin_percent ?? null,
+        new_price_from: a?.current?.active_from ?? null,
+        old_landed_price: a?.previous?.landed_price ?? null,
+        old_selling_price: a?.previous?.final_selling_price ?? null,
+        old_margin_percent: a?.previous?.margin_percent ?? null,
+        price_changed_on: a?.previous?.changed_on ?? null,
+        selling_price_change_percent: a?.selling_price_change_percent ?? null,
+      };
+    });
+
     return NextResponse.json({
       success: true,
-      data: dataResult.rows,
+      data: rows,
       pagination: {
         page,
         limit,

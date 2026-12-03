@@ -22,7 +22,31 @@ type VariantRow = {
   cost_price: number;
   pos_price: number;
   ecom_price: number;
+  // Average landed cost (GRN-weighted) and old vs new price, margins excl. GST
+  avg_landed_cost?: number | string | null;
+  avg_landed_basis?: "grn" | "price" | null;
+  avg_landed_margin_percent?: number | null;
+  new_landed_price?: number | string | null;
+  new_selling_price?: number | string | null;
+  new_margin_percent?: number | null;
+  new_price_from?: string | null;
+  old_landed_price?: number | string | null;
+  old_selling_price?: number | string | null;
+  old_margin_percent?: number | null;
+  price_changed_on?: string | null;
+  selling_price_change_percent?: number | null;
 };
+
+const fmtMoney = (value: number | string | null | undefined) =>
+  value == null || value === "" || !Number.isFinite(Number(value))
+    ? null
+    : `₹${Number(value).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+const fmtPct = (value: number | null | undefined) =>
+  value == null || !Number.isFinite(Number(value)) ? null : `${Number(value).toFixed(1)}%`;
+
+const marginTone = (value: number | null | undefined) =>
+  value == null ? "text-slate-400" : value < 0 ? "text-red-600" : value < 15 ? "text-amber-700" : "text-emerald-700";
 
 type PaginationInfo = {
   page: number;
@@ -318,20 +342,29 @@ export default function ProductVariantsReportPage() {
                 <th className="py-2.5 px-3 w-36">Barcode</th>
                 <th className="py-2.5 px-3 w-36">SKU</th>
                 <th className="py-2.5 px-3 w-28 text-right">Current Stock</th>
+                <th className="py-2.5 px-3 w-28 text-right" title="Weighted average purchase cost of stock received through GRNs (PO rate + allocated extra cost + operational cost). Falls back to the current landed price when there is no GRN.">
+                  Avg Landed Cost
+                </th>
+                <th className="py-2.5 px-3 w-40 text-right" title="Selling price (MRP incl. GST): previous price → current price">
+                  Old → New Price
+                </th>
+                <th className="py-2.5 px-3 w-36 text-right" title="Profit margin on selling price excl. GST: old price → new price, and on the average landed cost">
+                  Margin Old → New
+                </th>
                 <th className="py-2.5 px-3 w-24 text-center">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-slate-400">
+                  <td colSpan={11} className="py-12 text-center text-slate-400">
                     <div className="inline-block w-6 h-6 border-2 border-sky-600 border-t-transparent rounded-full animate-spin mb-2" />
                     <p className="text-xs text-slate-500">Loading product variants...</p>
                   </td>
                 </tr>
               ) : variants.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-slate-400">
+                  <td colSpan={11} className="py-12 text-center text-slate-400">
                     <p className="text-sm font-medium text-slate-600">No product variants found</p>
                     <p className="text-xs text-slate-400 mt-1">Try modifying your search query or barcode filter.</p>
                   </td>
@@ -402,6 +435,62 @@ export default function ProductVariantsReportPage() {
                           {v.current_stock}
                           {isOutOfStock ? " (Out)" : isLowStock ? " (Low)" : ""}
                         </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        {fmtMoney(v.avg_landed_cost) ? (
+                          <div>
+                            <div className="font-semibold text-slate-800">{fmtMoney(v.avg_landed_cost)}</div>
+                            <div className="text-[10px] text-slate-400">
+                              {v.avg_landed_basis === "grn" ? "GRN avg" : "Current landed"}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-slate-300">-</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        {fmtMoney(v.new_selling_price) ? (
+                          <div>
+                            <div className="text-slate-700">
+                              {fmtMoney(v.old_selling_price) ? (
+                                <span className="text-slate-400 line-through mr-1">{fmtMoney(v.old_selling_price)}</span>
+                              ) : null}
+                              <span className="font-semibold text-slate-800">{fmtMoney(v.new_selling_price)}</span>
+                            </div>
+                            {v.selling_price_change_percent != null ? (
+                              <div
+                                className={`text-[10px] ${v.selling_price_change_percent >= 0 ? "text-emerald-700" : "text-red-600"}`}
+                                title={v.price_changed_on ? `Changed on ${v.price_changed_on}` : undefined}
+                              >
+                                {v.selling_price_change_percent >= 0 ? "▲" : "▼"} {Math.abs(v.selling_price_change_percent).toFixed(1)}%
+                                {v.price_changed_on ? ` · ${v.price_changed_on}` : ""}
+                              </div>
+                            ) : (
+                              <div className="text-[10px] text-slate-400">No earlier price</div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-300">-</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        {fmtPct(v.new_margin_percent) ? (
+                          <div>
+                            <div>
+                              {fmtPct(v.old_margin_percent) ? (
+                                <span className={`mr-1 ${marginTone(v.old_margin_percent)}`}>{fmtPct(v.old_margin_percent)} →</span>
+                              ) : null}
+                              <span className={`font-semibold ${marginTone(v.new_margin_percent)}`}>{fmtPct(v.new_margin_percent)}</span>
+                            </div>
+                            {fmtPct(v.avg_landed_margin_percent) ? (
+                              <div className={`text-[10px] ${marginTone(v.avg_landed_margin_percent)}`}>
+                                On avg landed: {fmtPct(v.avg_landed_margin_percent)}
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <span className="text-slate-300">-</span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-center">
                         <Link
