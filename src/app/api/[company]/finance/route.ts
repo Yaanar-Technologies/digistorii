@@ -57,10 +57,23 @@ export async function GET(
         posGross = Number(posRes.rows[0]?.gross_total || 0);
 
         try {
+          // Credit notes with settlement recorded: the part adjusted on the exchange bill is already
+          // netted out of that bill's total, so only money paid back or moved to store credit is a return.
+          const hasSettlement = await client.query(
+            `SELECT 1 FROM information_schema.columns
+             WHERE table_schema = $1 AND table_name = 'sales_returns' AND column_name = 'return_no' LIMIT 1`,
+            [schema]
+          );
           const retRes = await client.query(
-            `SELECT COALESCE(SUM(refund_amount), 0) AS return_total
-             FROM "${schema}".sales_returns
-             WHERE txn_date >= $1::date AND txn_date <= $2::date`,
+            hasSettlement.rowCount
+              ? `SELECT COALESCE(SUM(CASE WHEN return_no IS NOT NULL
+                                           THEN COALESCE(refund_paid, 0) + COALESCE(wallet_credit, 0)
+                                           ELSE refund_amount END), 0) AS return_total
+                 FROM "${schema}".sales_returns
+                 WHERE txn_date >= $1::date AND txn_date <= $2::date`
+              : `SELECT COALESCE(SUM(refund_amount), 0) AS return_total
+                 FROM "${schema}".sales_returns
+                 WHERE txn_date >= $1::date AND txn_date <= $2::date`,
             [startDate, endDate]
           );
           posReturns = Number(retRes.rows[0]?.return_total || 0);

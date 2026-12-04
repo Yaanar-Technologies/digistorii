@@ -12,6 +12,7 @@ import {
   ArrowRightIcon,
 } from "@heroicons/react/24/outline";
 import { useCustomerAuthStore } from "@/store/customerAuthStore";
+import CustomerWalletCard from "@/components/storefront/CustomerWalletCard";
 
 export default function MyProfilePage() {
   const params = useParams();
@@ -119,6 +120,8 @@ export default function MyProfilePage() {
           <ArrowRightIcon className="h-3 w-3 text-slate-400" />
         </Link>
       </div>
+
+      <CustomerWalletCard company={company} />
 
       {feedback && (
         <div

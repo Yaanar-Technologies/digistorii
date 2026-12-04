@@ -32,6 +32,14 @@ import { useResolvedWarehouseContext } from "@/components/sales/useResolvedWareh
 import { useSalesCustomer } from "@/components/sales/useSalesCustomer";
 import { paginateLookupSelectedFirst, useProductLookup } from "@/hooks/useProductLookup";
 import ThermalInvoice from "@/components/ThermalInvoice";
+import PosBillSettingsModal from "@/components/sales/PosBillSettingsModal";
+import {
+    DEFAULT_REFUND_POLICY,
+    normalizeRefundPolicy,
+    RETURN_REASONS,
+    WALLET_PAYMENT_MODE_NAME,
+    type RefundPolicy,
+} from "@/lib/refundPolicy";
 import {
     applySalesRowCalculation,
     calculateSalesTotals,
@@ -124,6 +132,13 @@ export default function SalesForm() {
     const [returnError, setReturnError] = useState("");
     const [isReturnSelectionView, setIsReturnSelectionView] = useState(false);
     const [returnedItemsList, setReturnedItemsList] = useState<any[]>([]);
+    // Returns: reason, how any excess credit is settled, store refund policy and customer wallet
+    const [returnReason, setReturnReason] = useState<string>("");
+    const [refundTo, setRefundTo] = useState<"cash" | "wallet">("cash");
+    const [refundPayoutModeId, setRefundPayoutModeId] = useState<string>("");
+    const [refundPolicy, setRefundPolicy] = useState<RefundPolicy>(DEFAULT_REFUND_POLICY);
+    const [walletInfo, setWalletInfo] = useState<{ customerId: string; balance: number } | null>(null);
+    const [billSettingsOpen, setBillSettingsOpen] = useState(false);
     const {
         items: lookupItems,
         filteredItems: lookupFilteredItems,
@@ -608,6 +623,64 @@ export default function SalesForm() {
     const netTotalAmount = useMemo(() => {
         return roundMoney(Math.max(0, billingTotals.total - returnedCreditValue - couponDiscountAmount));
     }, [billingTotals.total, returnedCreditValue, couponDiscountAmount]);
+
+    // Return credit worth more than the new items: the excess is refunded or goes to store credit
+    const refundDue = useMemo(
+        () =>
+            roundMoney(
+                Math.max(0, returnedCreditValue - Math.max(0, billingTotals.total - couponDiscountAmount))
+            ),
+        [returnedCreditValue, billingTotals.total, couponDiscountAmount]
+    );
+    const effectiveRefundTo: "cash" | "wallet" =
+        refundPolicy.posMode === "exchange_only" ? "wallet" : refundTo;
+
+    const walletPaymentModeId = useMemo(() => {
+        const mode = paymentModes.find(
+            (m) => String(getPaymentModeName(m) || "").trim() === WALLET_PAYMENT_MODE_NAME
+        );
+        return mode ? Number(mode.id) : null;
+    }, [paymentModes]);
+    const refundPayoutModes = useMemo(
+        () => paymentModes.filter((m) => Number(m.id) !== walletPaymentModeId),
+        [paymentModes, walletPaymentModeId]
+    );
+    const resolvedRefundPayoutModeId = refundPayoutModeId || (refundPayoutModes[0] ? String(refundPayoutModes[0].id) : "");
+
+    // Store refund policy (Settings > Refund policy)
+    useEffect(() => {
+        if (!company) return;
+        let active = true;
+        fetch(`/api/${company}/refund-policy`, { headers: { "x-tenant": company } })
+            .then((res) => (res.ok ? res.json() : null))
+            .then((data) => {
+                if (active && data?.success) setRefundPolicy(normalizeRefundPolicy(data.policy));
+            })
+            .catch(() => undefined);
+        return () => {
+            active = false;
+        };
+    }, [company]);
+
+    // Store credit (wallet) balance of the selected customer
+    useEffect(() => {
+        const customerId = String(header.customer_id || "");
+        if (!company || !customerId) return;
+        let active = true;
+        fetch(`/api/${company}/wallet?customer_id=${encodeURIComponent(customerId)}`, {
+            headers: { "x-tenant": company },
+        })
+            .then((res) => (res.ok ? res.json() : null))
+            .then((data) => {
+                if (active && data?.success) setWalletInfo({ customerId, balance: Number(data.balance || 0) });
+            })
+            .catch(() => undefined);
+        return () => {
+            active = false;
+        };
+    }, [company, header.customer_id]);
+    const walletBalance =
+        walletInfo && walletInfo.customerId === String(header.customer_id || "") ? walletInfo.balance : null;
 
     const {
         activeWarehouseId,
@@ -1589,7 +1662,12 @@ export default function SalesForm() {
                     sold_qty: soldQty,
                     already_returned_qty: returnedQty,
                     available_qty: availableQty,
-                    unit_price: Number(d.rate || 0),
+                    // Credit per unit = what the customer paid for it (after discount, incl. GST); the
+                    // server recomputes this from the original bill when saving.
+                    unit_price:
+                        soldQty > 0 && Number(d.line_total || 0) > 0
+                            ? roundMoney(Number(d.line_total) / soldQty)
+                            : Number(d.rate || 0),
                     warehouse_id: d.warehouse_id || origHeader.warehouse_id || billAny.warehouse_id,
                     locator_id: d.locator_id || origHeader.locator_id || billAny.locator_id,
                     return_qty: 0,
@@ -1632,6 +1710,29 @@ export default function SalesForm() {
             });
         }
 
+        if (hasReturns && refundDue > 0) {
+            if (effectiveRefundTo === "cash" && !resolvedRefundPayoutModeId) {
+                newErrors.refund_mode = "Choose how the refund is paid";
+            }
+        }
+        if (walletPaymentModeId) {
+            const walletUsed = payments
+                .filter((p) => Number(p.payment_mode_id) === walletPaymentModeId)
+                .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+            if (walletUsed > 0) {
+                if (walletBalance === null) {
+                    newErrors.wallet = "Store credit balance not loaded for this customer";
+                } else if (walletUsed > walletBalance + 0.001) {
+                    newErrors.wallet = `Store credit available is only ₹${walletBalance.toFixed(2)}`;
+                } else if (walletUsed > netTotalAmount + 0.001) {
+                    newErrors.wallet = "Store credit used is more than the bill amount";
+                }
+                if (newErrors.wallet) {
+                    newErrors[`payment_mode_${walletPaymentModeId}`] = newErrors.wallet;
+                }
+            }
+        }
+
         // Allow payment amounts >= net total (excess will be calculated as Return Change)
         payments.forEach((payment) => {
             if (Number(payment.amount || 0) <= 0) {
@@ -1650,6 +1751,9 @@ export default function SalesForm() {
         setReturnItems([]);
         setReturnedItemsList([]);
         setIsReturnSelectionView(false);
+        setReturnReason("");
+        setRefundTo("cash");
+        setRefundPayoutModeId("");
         setFormState((prev) => ({
             ...prev,
             header: {
@@ -1800,6 +1904,13 @@ export default function SalesForm() {
                     returns: returnedItemsList.length > 0 ? {
                         sales_invoice_id: returnSelectionBill?.id,
                         refund_amount: returnedCreditValue,
+                        reason: returnReason || null,
+                        coupon_discount: couponDiscountAmount,
+                        refund_to: effectiveRefundTo,
+                        refund_payment_mode_id:
+                            effectiveRefundTo === "cash" && refundDue > 0
+                                ? Number(resolvedRefundPayoutModeId) || null
+                                : null,
                         items: returnedItemsList.map((item) => ({
                             sales_invoice_line_id: item.id,
                             product_id: item.product_id,
@@ -2384,6 +2495,25 @@ export default function SalesForm() {
                                         <span>Total Return Credit</span>
                                         <span>{returnedCreditValue.toFixed(2)}</span>
                                     </div>
+                                    <label className="mt-3 flex flex-col gap-1 text-xs font-medium text-indigo-900">
+                                        Return reason
+                                        <select
+                                            value={returnReason}
+                                            onChange={(e) => setReturnReason(e.target.value)}
+                                            className="h-9 rounded-md border border-indigo-200 bg-white px-2 text-sm font-normal text-gray-800"
+                                        >
+                                            <option value="">Select reason</option>
+                                            {RETURN_REASONS.map((reason) => (
+                                                <option key={reason} value={reason}>
+                                                    {reason}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </label>
+                                    <p className="mt-2 text-[11px] text-indigo-700">
+                                        Credit is what the customer paid per item (after discount, incl. GST). A credit note
+                                        number is issued when the bill is saved.
+                                    </p>
                                 </div>
                             )}
                         </section>
@@ -2442,6 +2572,65 @@ export default function SalesForm() {
                                         <span>{netTotalAmount.toFixed(2)}</span>
                                     </div>
                                 </div>
+                                {returnedItemsList.length > 0 && refundDue > 0 && (
+                                    <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">
+                                        <div className="flex justify-between text-sm font-bold">
+                                            <span>{effectiveRefundTo === "wallet" ? "To store credit" : "Refund to customer"}</span>
+                                            <span>{refundDue.toFixed(2)}</span>
+                                        </div>
+                                        {refundPolicy.posMode === "exchange_only" ? (
+                                            <p className="mt-1">
+                                                Store policy is exchange only: the balance is added to the customer&apos;s
+                                                store credit (wallet).
+                                            </p>
+                                        ) : (
+                                            <div className="mt-2 space-y-2">
+                                                <div className="flex gap-3">
+                                                    <label className="flex items-center gap-1">
+                                                        <input
+                                                            type="radio"
+                                                            checked={refundTo === "cash"}
+                                                            onChange={() => setRefundTo("cash")}
+                                                        />
+                                                        Pay back now
+                                                    </label>
+                                                    <label className="flex items-center gap-1">
+                                                        <input
+                                                            type="radio"
+                                                            checked={refundTo === "wallet"}
+                                                            onChange={() => setRefundTo("wallet")}
+                                                        />
+                                                        Store credit
+                                                    </label>
+                                                </div>
+                                                {refundTo === "cash" && (
+                                                    <select
+                                                        value={resolvedRefundPayoutModeId}
+                                                        onChange={(e) => setRefundPayoutModeId(e.target.value)}
+                                                        className="h-8 w-full rounded-md border border-amber-300 bg-white px-2 text-sm text-gray-800"
+                                                    >
+                                                        {refundPayoutModes.map((mode) => (
+                                                            <option key={mode.id} value={String(mode.id)}>
+                                                                {getPaymentModeName(mode)}
+                                                            </option>
+                                                        ))}
+                                                    </select>
+                                                )}
+                                            </div>
+                                        )}
+                                        {effectiveRefundTo === "wallet" && (
+                                            <p className="mt-1">Needs a registered customer with a mobile number.</p>
+                                        )}
+                                        {errors.refund_mode && <p className="mt-1 text-red-600">{errors.refund_mode}</p>}
+                                    </div>
+                                )}
+                                {walletBalance !== null && walletBalance > 0 && (
+                                    <div className="mt-2 flex justify-between rounded-lg bg-emerald-50 px-2 py-1.5 text-xs font-medium text-emerald-800">
+                                        <span>Store credit available</span>
+                                        <span>₹{walletBalance.toFixed(2)}</span>
+                                    </div>
+                                )}
+                                {errors.wallet && <p className="mt-1 text-xs text-red-600">{errors.wallet}</p>}
                             </div>
                             <div className="rounded-xl border border-gray-200 p-3 mt-3">
                                 <label className="mb-2 block text-[11px] font-semibold uppercase tracking-wide text-gray-500">
@@ -2625,6 +2814,13 @@ export default function SalesForm() {
                                         <span>Reset (Alt+N)</span>
                                     </button>
                                 </div>
+                                <button
+                                    type="button"
+                                    onClick={() => setBillSettingsOpen(true)}
+                                    className="mt-2 w-full text-right text-xs font-medium text-blue-600 hover:underline"
+                                >
+                                    Bill settings
+                                </button>
                             </div>
                         </div>
                     </aside>
@@ -2997,6 +3193,12 @@ export default function SalesForm() {
                     <kbd className="rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 text-xs text-white">↑ / ↓</kbd> Navigate Items
                 </span>
             </div>
+
+            <PosBillSettingsModal
+                open={billSettingsOpen}
+                onClose={() => setBillSettingsOpen(false)}
+                company={company}
+            />
 
             {/* Thermal Print Portal (MUST be inside the main container div) */}
             {typeof document !== "undefined" &&

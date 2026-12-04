@@ -5,6 +5,22 @@ import { getTenantSchema } from "@/lib/tenant";
 import { requireStaff } from "@/lib/apiGuard";
 import { isFinalStatus, insertStockLedgerEntry } from "@/lib/stockLedger";
 import { allocateSalesStockFIFO } from "@/lib/stockAllocation";
+import { staffDisplayName } from "@/lib/apiGuard";
+import {
+  computeReturnLines,
+  ensureSalesReturnColumns,
+  generateReturnNo,
+  ReturnValidationError,
+} from "@/lib/salesReturns";
+import {
+  assertWalletEligibleCustomer,
+  creditWallet,
+  debitWallet,
+  ensureWalletSchema,
+  getWalletPaymentModeId,
+  loadRefundPolicy,
+  WalletError,
+} from "@/lib/customerWallet";
 
 async function ensureSalesReturnTables(client: any, schema: string) {
   await client.query(`
@@ -318,6 +334,9 @@ export async function POST(req: NextRequest) {
 
     // Ensure Sales Return Tables exist
     await ensureSalesReturnTables(client, schema);
+    await ensureSalesReturnColumns(client, schema);
+    await ensureWalletSchema(client, schema);
+    const staffName = staffDisplayName(guard.staff);
     // await ensurePaymentsTrackingColumns(client, schema);
 
     const warehouseContext = await resolveWarehouseContext(client, schema, warehouseId);
@@ -374,6 +393,32 @@ export async function POST(req: NextRequest) {
       warehouseContext.warehouse_id
     );
 
+    // Store credit (wallet) used as a payment: debit the customer's wallet for this bill
+    const walletModeId = await getWalletPaymentModeId(client, schema);
+    const walletPaid = walletModeId
+      ? roundMoney(
+          normalizedPayments
+            .filter((row) => row.payment_mode_id === walletModeId)
+            .reduce((sum, row) => sum + Number(row.amount || 0), 0)
+        )
+      : 0;
+    if (walletPaid > 0) {
+      if (walletPaid > totalAmount + 0.001) {
+        throw new WalletError("Store credit used is more than the bill amount.");
+      }
+      const walletCustomerId = Number(header.customer_id);
+      await assertWalletEligibleCustomer(client, schema, walletCustomerId);
+      await debitWallet(client, schema, {
+        customerId: walletCustomerId,
+        amount: walletPaid,
+        source: "pos_redeem",
+        refType: "sales_header",
+        refId: salesId,
+        note: `Used on bill ${salesNo}`,
+        createdBy: staffName,
+      });
+    }
+
     const shouldAllocate = isFinalStatus(statusValue);
     let allocationWarehouseId: number | null = warehouseContext.warehouse_id;
     if (shouldAllocate) {
@@ -422,17 +467,115 @@ export async function POST(req: NextRequest) {
     }
 
     // Process returns (if present)
+    let returnNo: string | null = null;
+    let returnSettlement: Record<string, unknown> | null = null;
     if (returns && returns.items && returns.items.length > 0) {
+      // Value the returned lines from the original bill (what the customer paid, incl. GST);
+      // client prices are not trusted.
+      const salesInvoiceId = Number(returns.sales_invoice_id);
+      const computed = await computeReturnLines(client, schema, salesInvoiceId, returns.items);
+      const creditAmount = computed.total;
+      returnNo = await generateReturnNo(client, schema, header.sales_date);
+
+      // Exchange settlement: credit first pays for the new items; any excess follows the refund policy
+      const newItemsTotal = roundMoney(
+        (Array.isArray(details) ? details : []).reduce((sum: number, d: { line_total?: unknown }) => sum + Number(d.line_total || 0), 0)
+      );
+      const couponDiscount = Math.min(Math.max(0, roundMoney(returns.coupon_discount)), newItemsTotal);
+      const adjustedAmount = roundMoney(Math.min(creditAmount, Math.max(0, newItemsTotal - couponDiscount)));
+      const refundDue = roundMoney(creditAmount - adjustedAmount);
+      const policy = await loadRefundPolicy(client, schema);
+      const refundToWallet = policy.posMode === "exchange_only" || returns.refund_to === "wallet";
+      let refundPaid = 0;
+      let walletCredit = 0;
+      let refundMode = refundDue > 0 ? (refundToWallet ? "wallet" : "cash_refund") : "exchange";
+
       const returnRes = await client.query(
         `INSERT INTO "${schema}".sales_returns
-          (tenant_id, sales_invoice_id, txn_date, refund_amount, created_by, created_at)
-         VALUES ($1, $2, $3, $4, $5, NOW())
+          (tenant_id, sales_invoice_id, txn_date, refund_amount, created_by, created_at,
+           return_no, sales_header_id, customer_id, reason, taxable_amount, tax_amount,
+           adjusted_amount, refund_due, refund_mode)
+         VALUES ($1, $2, $3, $4, $5, NOW(), $6, $7, $8, $9, $10, $11, $12, $13, $14)
          RETURNING id`,
-        [company, returns.sales_invoice_id, header.sales_date, returns.refund_amount, userId]
+        [
+          company,
+          salesInvoiceId,
+          header.sales_date,
+          creditAmount,
+          userId,
+          returnNo,
+          salesId,
+          toPositiveInt(header.customer_id),
+          typeof returns.reason === "string" ? returns.reason.slice(0, 120) : null,
+          computed.taxable,
+          computed.tax,
+          adjustedAmount,
+          refundDue,
+          refundMode,
+        ]
       );
       const returnId = returnRes.rows[0].id;
+      const computedByLine = new Map(computed.lines.map((l) => [l.sales_invoice_line_id, l]));
 
-      for (const item of returns.items) {
+      if (refundDue > 0) {
+        if (refundToWallet) {
+          const walletCustomerId = Number(header.customer_id);
+          await assertWalletEligibleCustomer(client, schema, walletCustomerId);
+          await creditWallet(client, schema, {
+            customerId: walletCustomerId,
+            amount: refundDue,
+            source: "pos_return",
+            refType: "sales_return",
+            refId: returnId,
+            note: `Credit note ${returnNo} against bill ${salesNo}`,
+            createdBy: staffName,
+          });
+          walletCredit = refundDue;
+        } else {
+          const payoutModeId = toPositiveInt(returns.refund_payment_mode_id);
+          if (!payoutModeId || payoutModeId === walletModeId) {
+            throw new ReturnValidationError("Choose how the refund is paid (cash, UPI, card…).");
+          }
+          const modeRes = await client.query(
+            `SELECT name FROM "${schema}".payment_modes WHERE id = $1 LIMIT 1`,
+            [payoutModeId]
+          );
+          if (!modeRes.rowCount) throw new ReturnValidationError("Refund payment mode is invalid.");
+          await client.query(
+            `INSERT INTO "${schema}".pos_refund_payouts
+               (sales_return_id, sales_header_id, amount, payment_mode_id, payment_mode_name, paid_by)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [returnId, salesId, refundDue, payoutModeId, modeRes.rows[0].name, staffName]
+          );
+          refundPaid = refundDue;
+        }
+        if (!refundPaid && !walletCredit) refundMode = "exchange";
+      }
+      await client.query(
+        `UPDATE "${schema}".sales_returns SET refund_paid = $1, wallet_credit = $2, refund_mode = $3 WHERE id = $4`,
+        [refundPaid, walletCredit, refundMode, returnId]
+      );
+      returnSettlement = {
+        return_no: returnNo,
+        credit_amount: creditAmount,
+        adjusted_amount: adjustedAmount,
+        refund_due: refundDue,
+        refund_paid: refundPaid,
+        wallet_credit: walletCredit,
+        refund_mode: refundMode,
+      };
+
+      for (const rawItem of returns.items) {
+        const computedLine = computedByLine.get(Number(rawItem.sales_invoice_line_id));
+        if (!computedLine) continue;
+        // Lines repeated in the request were merged; insert each line once
+        computedByLine.delete(Number(rawItem.sales_invoice_line_id));
+        const item = {
+          ...rawItem,
+          product_id: computedLine.product_id,
+          returned_qty: computedLine.returned_qty,
+          unit_price: computedLine.unit_price,
+        };
         const qtyCheck = await client.query(
           `SELECT qty FROM "${schema}".sales_detail WHERE id = $1`,
           [item.sales_invoice_line_id]
@@ -454,8 +597,8 @@ export async function POST(req: NextRequest) {
 
         const retItemRes = await client.query(
           `INSERT INTO "${schema}".sales_return_items
-            (sales_return_id, sales_invoice_line_id, product_id, warehouse_id, locator_id, returned_qty, unit_price)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+            (sales_return_id, sales_invoice_line_id, product_id, warehouse_id, locator_id, returned_qty, unit_price, tax_amount, line_total)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
            RETURNING id`,
           [
             returnId,
@@ -464,7 +607,9 @@ export async function POST(req: NextRequest) {
             item.warehouse_id || warehouseId,
             item.locator_id || null,
             item.returned_qty,
-            item.unit_price
+            item.unit_price,
+            computedLine.tax_amount,
+            computedLine.line_total
           ]
         );
         const returnLineItemId = retItemRes.rows[0].id;
@@ -513,6 +658,8 @@ export async function POST(req: NextRequest) {
       sales_no: salesNo,
       id: salesId,
       payment_status: paymentStatus,
+      return_no: returnNo,
+      return_settlement: returnSettlement,
     });
   } catch (err: any) {
     await client.query("ROLLBACK");
@@ -522,6 +669,9 @@ export async function POST(req: NextRequest) {
     if (err.code === "23505") msg = "Duplicate entry detected";
     else if (err.message) msg = err.message;
     if (msg === "Insufficient stock" || msg === "Warehouse not set for this sale") {
+      statusCode = 400;
+    }
+    if (err instanceof ReturnValidationError || err instanceof WalletError) {
       statusCode = 400;
     }
 

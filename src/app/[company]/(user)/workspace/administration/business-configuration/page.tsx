@@ -8,6 +8,7 @@ import Link from "next/link";
 import { City, Country, State } from "country-state-city";
 import { InformationCircleIcon } from "@heroicons/react/24/outline";
 import { useTenant } from "@/context/TenantContext";
+import RefundPolicyCard from "@/components/settings/RefundPolicyCard";
 
 type SubscriptionStats = {
   plan_name: string;
@@ -736,6 +737,9 @@ export default function BusinessConfigurationPage() {
           </table>
         </div>
       </section>
+
+      {/* Section 5: Refund policy (POS and online store) */}
+      <RefundPolicyCard company={company} />
 
     </div>
   );

@@ -2,6 +2,8 @@
 
 import React, { forwardRef, useMemo } from "react";
 import { useTenant } from "@/context/TenantContext";
+import type { BillReturnInfo } from "@/lib/salesReturns";
+import { DEFAULT_POS_BILL_SETTINGS, type PosBillSettings } from "@/lib/posBillSettings";
 
 type TaxComponent = {
   component_name: string;
@@ -108,6 +110,9 @@ const ThermalInvoice = forwardRef<HTMLDivElement, Props>(({ header, details, onD
     location?: Record<string, string>;
     salesmanName?: string;
     paymentModes?: { name?: string; payment_mode_name?: string; amount?: number }[];
+    returnInfo?: BillReturnInfo | null;
+    billSettings?: PosBillSettings | null;
+    returnPolicyText?: string;
   } | null>(null);
 
   React.useEffect(() => {
@@ -164,6 +169,17 @@ const ThermalInvoice = forwardRef<HTMLDivElement, Props>(({ header, details, onD
     .join(", ") || header.company_address || header.address || header.customer_address || "";
 
 
+  // Return / exchange (credit note) on this bill, and bill print settings
+  const returnInfo = thermalData?.returnInfo || null;
+  const billSettings = thermalData?.billSettings || DEFAULT_POS_BILL_SETTINGS;
+  const returnPolicyText = String(thermalData?.returnPolicyText || "").trim();
+  const billTitle = returnInfo
+    ? details.length > 0
+      ? billSettings.exchangeTitle
+      : billSettings.creditNoteTitle
+    : "TAX INVOICE";
+  const newItemsTotal = details.reduce((sum, row) => sum + Number(row.line_total || 0), 0);
+
   const companyName =
     thermalData?.company?.company_name ||
     header?.company_name ||
@@ -207,13 +223,15 @@ const ThermalInvoice = forwardRef<HTMLDivElement, Props>(({ header, details, onD
     const totalQty = details.reduce((sum, row) => sum + Number(row.qty || 0), 0);
     const totalDiscount = details.reduce((sum, row) => sum + Number(row.discount || 0), 0);
     const amount = Number(header.subtotal || 0) + totalDiscount;
+    // On exchange bills the total is net of the return credit; add it back for the rounding line
     const rounding =
-      Number(header.total_amount || 0) -
+      Number(header.total_amount || 0) +
+      Number(returnInfo?.adjusted_amount || 0) -
       Number(header.subtotal || 0) -
       Number(header.tax_amount || 0);
 
     return { totalQty, totalDiscount, amount, rounding, savings: totalDiscount };
-  }, [details, header.subtotal, header.tax_amount, header.total_amount]);
+  }, [details, header.subtotal, header.tax_amount, header.total_amount, returnInfo?.adjusted_amount]);
 
   const taxGroups = useMemo(() => {
     const grouped = new Map<
@@ -277,7 +295,7 @@ const ThermalInvoice = forwardRef<HTMLDivElement, Props>(({ header, details, onD
         {locationAddress ? <div>{locationAddress}</div> : null}
         {companyPhone ? <div>Ph: {companyPhone}</div> : null}
         {companyGstin ? <div>GST: {companyGstin}</div> : null}
-        <div style={{ marginTop: "4px", fontWeight: 700 }}>TAX INVOICE</div>
+        <div style={{ marginTop: "4px", fontWeight: 700 }}>{billTitle}</div>
       </div>
 
       <div style={{ margin: "4px 0" }}>{divider}</div>
@@ -287,6 +305,18 @@ const ThermalInvoice = forwardRef<HTMLDivElement, Props>(({ header, details, onD
           <span style={labelStyle}>Bill No          :</span>
           <span style={valueStyle}>{header.sales_no}</span>
         </div>
+        {returnInfo?.return_no ? (
+          <div style={keyRowStyle}>
+            <span style={labelStyle}>Credit Note No   :</span>
+            <span style={valueStyle}>{returnInfo.return_no}</span>
+          </div>
+        ) : null}
+        {returnInfo?.against_bill ? (
+          <div style={keyRowStyle}>
+            <span style={labelStyle}>Against Bill     :</span>
+            <span style={valueStyle}>{returnInfo.against_bill}</span>
+          </div>
+        ) : null}
         <div style={keyRowStyle}>
           <span style={labelStyle}>Date             :</span>
           <span style={valueStyle}>{formatDateTime(header.sales_date)}</span>
@@ -352,6 +382,34 @@ const ThermalInvoice = forwardRef<HTMLDivElement, Props>(({ header, details, onD
         );
       })}
 
+      {returnInfo && returnInfo.items.length > 0 ? (
+        <>
+          <div style={{ margin: "4px 0" }}>{divider}</div>
+          <div style={{ fontWeight: 700 }}>RETURNED ITEMS</div>
+          {returnInfo.reason ? <div style={{ fontSize: "10px" }}>Reason: {returnInfo.reason}</div> : null}
+          {returnInfo.items.map((item, index) => (
+            <div key={`ret-${index}`} style={{ marginTop: "3px" }}>
+              <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{item.product_name || "Item"}</div>
+              {item.sku ? <div style={{ fontSize: "10px" }}>SKU: {item.sku}</div> : null}
+              <div style={keyRowStyle}>
+                <span style={labelStyle}>{`${item.qty} x ${currency(item.unit_price)}`}</span>
+                <span style={{ ...valueStyle, fontWeight: 700 }}>-{currency(item.line_total)}</span>
+              </div>
+            </div>
+          ))}
+          <div style={{ ...keyRowStyle, fontWeight: 700, marginTop: "2px" }}>
+            <span style={labelStyle}>Return Credit   :</span>
+            <span style={valueStyle}>-{currency(returnInfo.credit_amount)}</span>
+          </div>
+          {billSettings.showReturnTax && returnInfo.tax_amount > 0 ? (
+            <div style={{ ...keyRowStyle, fontSize: "10px" }}>
+              <span style={labelStyle}>GST reversed (incl.):</span>
+              <span style={valueStyle}>{currency(returnInfo.tax_amount)}</span>
+            </div>
+          ) : null}
+        </>
+      ) : null}
+
       <div style={{ margin: "4px 0" }}>{divider}</div>
 
       <div style={{ display: "grid", gap: "1px" }}>
@@ -382,9 +440,35 @@ const ThermalInvoice = forwardRef<HTMLDivElement, Props>(({ header, details, onD
       <div style={{ margin: "4px 0" }}>{divider}</div>
 
       <div style={{ ...keyRowStyle, fontWeight: 700, fontSize: "13px" }}>
-        <span style={labelStyle}>TOTAL AMOUNT    :</span>
+        <span style={labelStyle}>{returnInfo ? "NET PAYABLE     :" : "TOTAL AMOUNT    :"}</span>
         <span style={valueStyle}>{currency(Number(header.total_amount || 0))}</span>
       </div>
+      {returnInfo ? (
+        <div style={{ display: "grid", gap: "1px", marginTop: "2px", fontSize: "10px" }}>
+          <div style={keyRowStyle}>
+            <span style={labelStyle}>New items        :</span>
+            <span style={valueStyle}>{currency(newItemsTotal)}</span>
+          </div>
+          {returnInfo.adjusted_amount > 0 ? (
+            <div style={keyRowStyle}>
+              <span style={labelStyle}>Credit adjusted  :</span>
+              <span style={valueStyle}>-{currency(returnInfo.adjusted_amount)}</span>
+            </div>
+          ) : null}
+          {returnInfo.refund_paid > 0 ? (
+            <div style={{ ...keyRowStyle, fontWeight: 700, fontSize: "11px" }}>
+              <span style={labelStyle}>REFUND PAID{returnInfo.refund_mode_name ? ` (${returnInfo.refund_mode_name})` : ""}:</span>
+              <span style={valueStyle}>{currency(returnInfo.refund_paid)}</span>
+            </div>
+          ) : null}
+          {returnInfo.wallet_credit > 0 ? (
+            <div style={{ ...keyRowStyle, fontWeight: 700, fontSize: "11px" }}>
+              <span style={labelStyle}>ADDED TO STORE CREDIT:</span>
+              <span style={valueStyle}>{currency(returnInfo.wallet_credit)}</span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <div style={{ display: "grid", gap: "1px", marginTop: "3px" }}>
         <div style={keyRowStyle}>
@@ -472,9 +556,27 @@ const ThermalInvoice = forwardRef<HTMLDivElement, Props>(({ header, details, onD
 
       <div style={{ margin: "4px 0" }}>{divider}</div>
 
+      {returnInfo && returnInfo.wallet_credit > 0 ? (
+        <div style={{ fontSize: "10px", marginBottom: "3px" }}>
+          Store credit can be used on your next purchase in store or online with your registered mobile number.
+        </div>
+      ) : null}
+      {returnPolicyText && (returnInfo || billSettings.showPolicyOnSaleBills) ? (
+        <div style={{ fontSize: "10px", whiteSpace: "pre-wrap", marginBottom: "3px" }}>
+          <span style={{ fontWeight: 700 }}>Return policy: </span>
+          {returnPolicyText}
+        </div>
+      ) : null}
+      {returnInfo && billSettings.showSignatures ? (
+        <div style={{ ...keyRowStyle, fontSize: "10px", marginTop: "18px" }}>
+          <span style={labelStyle}>Customer Sign</span>
+          <span style={valueStyle}>Authorised Sign</span>
+        </div>
+      ) : null}
+
       <div style={{ marginTop: "4px", textAlign: "center" }}>
-        <div style={{ fontWeight: 700 }}>*** THANK YOU ***</div>
-        <div>VISIT AGAIN</div>
+        {billSettings.footerLine1 ? <div style={{ fontWeight: 700 }}>{billSettings.footerLine1}</div> : null}
+        {billSettings.footerLine2 ? <div>{billSettings.footerLine2}</div> : null}
       </div>
     </div>
   );
