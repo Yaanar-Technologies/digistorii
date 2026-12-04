@@ -1,14 +1,22 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import ProductFilters from "@/app/[company]/(user)/workspace/inventory/products/components/ProductFilters";
 import {
   PRODUCT_LOOKUP_COLUMNS,
   PRODUCT_LOOKUP_COLUMN_LABELS,
+  PRODUCT_LOOKUP_GRN_WINDOWS,
+  PRODUCT_LOOKUP_SORT_OPTIONS,
   ProductLookupItem,
+  type ProductLookupSort,
 } from "@/lib/product-lookup";
-import { findProductByBarcodeOrCode, type ProductLookupFilters } from "@/hooks/useProductLookup";
+import {
+  buildGrnFilterOptions,
+  EMPTY_PRODUCT_LOOKUP_FILTERS,
+  findProductByBarcodeOrCode,
+  type ProductLookupFilters,
+} from "@/hooks/useProductLookup";
 import { useNotify } from "@/hooks/useNotify";
 
 type ProductLookupModalProps = {
@@ -89,7 +97,19 @@ export default function ProductLookupModal({
     return () => clearTimeout(timer);
   }, [open]);
 
+  const grnPool = allItems && allItems.length > 0 ? allItems : items;
+  const { grnOptions, supplierOptions } = useMemo(() => buildGrnFilterOptions(grnPool), [grnPool]);
+
   if (!open) return null;
+
+  const columnCount = PRODUCT_LOOKUP_COLUMNS.length + 1;
+  const hasGrnFilter = Boolean(filters.grnId || filters.grnSupplier || filters.grnWindow || filters.sort);
+  const setGrnFilter = (patch: Partial<ProductLookupFilters>) => onFiltersChange({ ...filters, ...patch });
+  const formatGrnDate = (value: string) => {
+    const [y, m, d] = value.split("-").map(Number);
+    if (!y || !m || !d) return value;
+    return new Date(y, m - 1, d).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
+  };
 
   const startIndex = totalCount === 0 ? 0 : (page - 1) * itemsPerPage + 1;
   const endIndex = Math.min(page * itemsPerPage, totalCount);
@@ -163,8 +183,16 @@ export default function ProductLookupModal({
 
     const isVisibleInCurrentItems = items.some((i) => i.variant_id === match.variant_id);
     if (!isVisibleInCurrentItems) {
-      if (filters.search || filters.type || filters.category || filters.source) {
-        onFiltersChange({ search: "", type: "", category: "", source: "" });
+      if (
+        filters.search ||
+        filters.type ||
+        filters.category ||
+        filters.source ||
+        filters.grnId ||
+        filters.grnSupplier ||
+        filters.grnWindow
+      ) {
+        onFiltersChange({ ...EMPTY_PRODUCT_LOOKUP_FILTERS, sort: filters.sort || "" });
       }
       onPageChange(1);
     }
@@ -219,6 +247,75 @@ export default function ProductLookupModal({
             autoFocusBarcode={open}
             barcodeInputRef={barcodeInputRef}
           />
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+              Purchase GRN
+              <select
+                value={filters.grnId || ""}
+                onChange={(e) => setGrnFilter({ grnId: e.target.value })}
+                className="h-9 min-w-[260px] max-w-[360px] rounded-md border border-gray-300 bg-white px-2 text-sm text-gray-700"
+              >
+                <option value="">All GRNs</option>
+                {grnOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+              GRN Supplier
+              <select
+                value={filters.grnSupplier || ""}
+                onChange={(e) => setGrnFilter({ grnSupplier: e.target.value })}
+                className="h-9 min-w-[180px] rounded-md border border-gray-300 bg-white px-2 text-sm text-gray-700"
+              >
+                <option value="">All suppliers</option>
+                {supplierOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+              GRN Date
+              <select
+                value={filters.grnWindow || ""}
+                onChange={(e) => setGrnFilter({ grnWindow: e.target.value })}
+                className="h-9 min-w-[170px] rounded-md border border-gray-300 bg-white px-2 text-sm text-gray-700"
+              >
+                {PRODUCT_LOOKUP_GRN_WINDOWS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+              Sort by
+              <select
+                value={filters.sort || ""}
+                onChange={(e) => setGrnFilter({ sort: e.target.value as ProductLookupSort })}
+                className="h-9 min-w-[170px] rounded-md border border-gray-300 bg-white px-2 text-sm text-gray-700"
+              >
+                {PRODUCT_LOOKUP_SORT_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {hasGrnFilter && (
+              <button
+                type="button"
+                onClick={() => setGrnFilter({ grnId: "", grnSupplier: "", grnWindow: "", sort: "" })}
+                className="h-9 rounded-md border border-gray-300 bg-white px-3 text-sm text-gray-600 hover:bg-gray-100"
+              >
+                Clear GRN filters
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="bg-white shadow-lg flex-1 overflow-y-auto relative">
@@ -249,13 +346,13 @@ export default function ProductLookupModal({
             <tbody>
               {loading ? (
                 <tr className="border-t">
-                  <td colSpan={isPurchaseLookup ? 11 : 10} className="p-6 text-center text-gray-500">
+                  <td colSpan={isPurchaseLookup ? columnCount + 1 : columnCount} className="p-6 text-center text-gray-500">
                     Loading products...
                   </td>
                 </tr>
               ) : items.length === 0 ? (
                 <tr className="border-t">
-                  <td colSpan={isPurchaseLookup ? 11 : 10} className="p-6 text-center text-gray-500">
+                  <td colSpan={isPurchaseLookup ? columnCount + 1 : columnCount} className="p-6 text-center text-gray-500">
                     No products found.
                   </td>
                 </tr>
@@ -290,16 +387,22 @@ export default function ProductLookupModal({
                         </span>
                       );
                     })(),
-                    new_stock_date: item.new_stock_date ? (
-                      <span className="text-xs text-gray-700 whitespace-nowrap">
-                        {new Date(item.new_stock_date).toLocaleDateString("en-US", {
-                          month: "short",
-                          day: "numeric",
-                          year: "numeric",
-                        })}
-                      </span>
+                    last_grn: item.last_grn_id ? (
+                      <div
+                        className="flex flex-col text-xs leading-tight whitespace-nowrap"
+                        title={`Latest purchase GRN ${item.last_grn_no || ""}${item.last_grn_qty != null ? ` · received ${Number(item.last_grn_qty)}` : ""}`}
+                      >
+                        <span className="font-semibold text-gray-800">{item.last_grn_no || `GRN #${item.last_grn_id}`}</span>
+                        <span className="text-gray-600">
+                          {item.last_grn_date ? formatGrnDate(item.last_grn_date) : "-"}
+                          {item.last_grn_qty != null ? ` · Qty ${Number(item.last_grn_qty)}` : ""}
+                        </span>
+                        {item.last_grn_supplier && (
+                          <span className="max-w-[160px] truncate text-gray-500">{item.last_grn_supplier}</span>
+                        )}
+                      </div>
                     ) : (
-                      "-"
+                      <span className="text-xs text-gray-400">No GRN</span>
                     ),
                     created_on: item.created_on ? (
                       <span className="text-xs text-gray-500 whitespace-nowrap">

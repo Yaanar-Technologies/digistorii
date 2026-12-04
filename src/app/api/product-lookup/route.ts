@@ -276,7 +276,13 @@ ORDER BY d.id
           last_supplier_price.price AS last_price_this_supplier,
           lowest_price.price AS lowest_price_overall,
           lowest_price.supplier_name AS lowest_price_supplier_name,
-          lowest_price.price_date AS lowest_price_date
+          lowest_price.price_date AS lowest_price_date,
+          last_grn.grn_id::int AS last_grn_id,
+          last_grn.grn_no AS last_grn_no,
+          last_grn.grn_date AS last_grn_date,
+          last_grn.supplier_id AS last_grn_supplier_id,
+          last_grn.supplier_name AS last_grn_supplier,
+          last_grn.qty AS last_grn_qty
         FROM "${schema}".product_variants pv
         INNER JOIN "${schema}".products p
           ON p.id = pv.product_id
@@ -316,6 +322,27 @@ ORDER BY d.id
           ORDER BY d.rate ASC, h.purchase_date DESC
           LIMIT 1
         ) lowest_price ON TRUE
+        LEFT JOIN LATERAL (
+          -- Latest posted purchase GRN for this variant (GRN no., date, supplier, qty)
+          SELECT h.id AS grn_id,
+                 h.grn_no,
+                 to_char(h.grn_date, 'YYYY-MM-DD') AS grn_date,
+                 h.supplier_id,
+                 s.name AS supplier_name,
+                 SUM(sl.qty_in) AS qty
+          FROM "${schema}".stock_ledger sl
+          INNER JOIN "${schema}".grn_header h
+            ON h.id = sl.ref_id
+          LEFT JOIN "${schema}".suppliers s
+            ON s.id = h.supplier_id
+          WHERE sl.product_id = pv.id
+            AND sl.ref_type = 'grn_header'
+            AND sl.qty_in > 0
+            AND ($2::int IS NULL OR sl.warehouse_id = $2::int)
+          GROUP BY h.id, h.grn_no, h.grn_date, h.supplier_id, s.name
+          ORDER BY h.grn_date DESC NULLS LAST, h.id DESC
+          LIMIT 1
+        ) last_grn ON TRUE
         WHERE p.status = 1
           AND pv.status IN ('draft', 'active')
           ${salesProductFilter}
@@ -350,7 +377,13 @@ ORDER BY d.id
           p.hsn_code,
           pv.barcode,
           new_stock.latest_stock_date AS new_stock_date,
-          pv.created_at AS created_on
+          pv.created_at AS created_on,
+          last_grn.grn_id::int AS last_grn_id,
+          last_grn.grn_no AS last_grn_no,
+          last_grn.grn_date AS last_grn_date,
+          last_grn.supplier_id AS last_grn_supplier_id,
+          last_grn.supplier_name AS last_grn_supplier,
+          last_grn.qty AS last_grn_qty
         FROM "${schema}".product_variants pv
         INNER JOIN "${schema}".products p
           ON p.id = pv.product_id
@@ -378,6 +411,27 @@ ORDER BY d.id
           WHERE sl.product_id = pv.id
             AND sl.qty_in > 0
         ) new_stock ON TRUE
+        LEFT JOIN LATERAL (
+          -- Latest posted purchase GRN for this variant (GRN no., date, supplier, qty)
+          SELECT h.id AS grn_id,
+                 h.grn_no,
+                 to_char(h.grn_date, 'YYYY-MM-DD') AS grn_date,
+                 h.supplier_id,
+                 s.name AS supplier_name,
+                 SUM(sl.qty_in) AS qty
+          FROM "${schema}".stock_ledger sl
+          INNER JOIN "${schema}".grn_header h
+            ON h.id = sl.ref_id
+          LEFT JOIN "${schema}".suppliers s
+            ON s.id = h.supplier_id
+          WHERE sl.product_id = pv.id
+            AND sl.ref_type = 'grn_header'
+            AND sl.qty_in > 0
+            AND ($2::int IS NULL OR sl.warehouse_id = $2::int)
+          GROUP BY h.id, h.grn_no, h.grn_date, h.supplier_id, s.name
+          ORDER BY h.grn_date DESC NULLS LAST, h.id DESC
+          LIMIT 1
+        ) last_grn ON TRUE
         WHERE p.status = 1
           AND pv.status IN ('draft', 'active')
           ${salesProductFilter}
@@ -413,7 +467,13 @@ ORDER BY d.id
           p.hsn_code,
           pv.barcode,
           new_stock.latest_stock_date AS new_stock_date,
-          pv.created_at AS created_on
+          pv.created_at AS created_on,
+          last_grn.grn_id::int AS last_grn_id,
+          last_grn.grn_no AS last_grn_no,
+          last_grn.grn_date AS last_grn_date,
+          last_grn.supplier_id AS last_grn_supplier_id,
+          last_grn.supplier_name AS last_grn_supplier,
+          last_grn.qty AS last_grn_qty
         FROM "${schema}".product_variants pv
         INNER JOIN "${schema}".products p
           ON p.id = pv.product_id
@@ -441,6 +501,27 @@ ORDER BY d.id
           WHERE sl.product_id = pv.id
             AND sl.qty_in > 0
         ) new_stock ON TRUE
+        LEFT JOIN LATERAL (
+          -- Latest posted purchase GRN for this variant (GRN no., date, supplier, qty)
+          SELECT h.id AS grn_id,
+                 h.grn_no,
+                 to_char(h.grn_date, 'YYYY-MM-DD') AS grn_date,
+                 h.supplier_id,
+                 s.name AS supplier_name,
+                 SUM(sl.qty_in) AS qty
+          FROM "${schema}".stock_ledger sl
+          INNER JOIN "${schema}".grn_header h
+            ON h.id = sl.ref_id
+          LEFT JOIN "${schema}".suppliers s
+            ON s.id = h.supplier_id
+          WHERE sl.product_id = pv.id
+            AND sl.ref_type = 'grn_header'
+            AND sl.qty_in > 0
+            AND ($2::int IS NULL OR sl.warehouse_id = $2::int)
+          GROUP BY h.id, h.grn_no, h.grn_date, h.supplier_id, s.name
+          ORDER BY h.grn_date DESC NULLS LAST, h.id DESC
+          LIMIT 1
+        ) last_grn ON TRUE
         WHERE p.status = 1
           AND pv.status IN ('draft', 'active')
           ${salesProductFilter}

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTenant } from "@/context/TenantContext";
-import type { ProductLookupItem } from "@/lib/product-lookup";
+import type { ProductLookupItem, ProductLookupSort } from "@/lib/product-lookup";
 import { apiFetch } from "@/lib/apiFetch";
 
 export type ProductLookupFilters = {
@@ -10,7 +10,156 @@ export type ProductLookupFilters = {
   type: string;
   category: string;
   source: string;
+  /** Latest purchase GRN id ("" = any). */
+  grnId?: string;
+  /** Supplier of the latest GRN (supplier id or name, "" = any). */
+  grnSupplier?: string;
+  /** "" | "7" | "30" | "90" (days since latest GRN) | "none" (never received via GRN). */
+  grnWindow?: string;
+  sort?: ProductLookupSort;
 };
+
+export const EMPTY_PRODUCT_LOOKUP_FILTERS: ProductLookupFilters = {
+  search: "",
+  type: "",
+  category: "",
+  source: "",
+  grnId: "",
+  grnSupplier: "",
+  grnWindow: "",
+  sort: "",
+};
+
+function localIsoDate(d: Date) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function supplierKey(item: ProductLookupItem) {
+  if (item.last_grn_supplier_id != null && item.last_grn_supplier_id !== "") {
+    return `id:${item.last_grn_supplier_id}`;
+  }
+  const name = String(item.last_grn_supplier || "").trim();
+  return name ? `name:${name.toLowerCase()}` : "";
+}
+
+function timeValue(value?: string | null) {
+  if (!value) return Number.NEGATIVE_INFINITY;
+  const t = new Date(value).getTime();
+  return Number.isFinite(t) ? t : Number.NEGATIVE_INFINITY;
+}
+
+/** Newest GRN first: GRN date, then GRN id; variants never received via GRN go last. */
+export function compareByLatestGrn(a: ProductLookupItem, b: ProductLookupItem) {
+  const da = a.last_grn_date || "";
+  const db = b.last_grn_date || "";
+  if (da !== db) {
+    if (!da) return 1;
+    if (!db) return -1;
+    return da < db ? 1 : -1;
+  }
+  return Number(b.last_grn_id || 0) - Number(a.last_grn_id || 0);
+}
+
+/**
+ * Shared filter + sort for the product lookup. The list keeps the API order
+ * unless a sort is chosen (Array.prototype.sort is stable).
+ */
+export function applyProductLookupFilters(
+  items: ProductLookupItem[],
+  filters: ProductLookupFilters,
+  today: Date = new Date()
+) {
+  const search = filters.search.trim().toLowerCase();
+  const grnId = String(filters.grnId || "");
+  const grnSupplier = String(filters.grnSupplier || "");
+  const grnWindow = String(filters.grnWindow || "");
+  let cutoff = "";
+  if (grnWindow && grnWindow !== "none") {
+    const days = Number(grnWindow);
+    if (Number.isFinite(days) && days > 0) {
+      const d = new Date(today);
+      d.setDate(d.getDate() - days);
+      cutoff = localIsoDate(d);
+    }
+  }
+
+  const result = items.filter((item) => {
+    const matchSearch = search
+      ? `${item.sku} ${item.name} ${item.last_grn_no || ""}`.toLowerCase().includes(search)
+      : true;
+    const matchType = filters.type ? item.type === filters.type : true;
+    const matchCategory = filters.category
+      ? String(item.category_name || "") === filters.category
+      : true;
+    const matchSource = filters.source ? item.source === filters.source : true;
+    const matchGrn = grnId ? String(item.last_grn_id ?? "") === grnId : true;
+    const matchSupplier = grnSupplier ? supplierKey(item) === grnSupplier : true;
+    let matchWindow = true;
+    if (grnWindow === "none") matchWindow = !item.last_grn_id;
+    else if (cutoff) matchWindow = Boolean(item.last_grn_date && item.last_grn_date >= cutoff);
+    return (
+      matchSearch && matchType && matchCategory && matchSource && matchGrn && matchSupplier && matchWindow
+    );
+  });
+
+  switch (filters.sort) {
+    case "grn_desc":
+      result.sort(compareByLatestGrn);
+      break;
+    case "stock_in_desc":
+      result.sort((a, b) => timeValue(b.new_stock_date) - timeValue(a.new_stock_date));
+      break;
+    case "created_desc":
+      result.sort((a, b) => timeValue(b.created_on) - timeValue(a.created_on));
+      break;
+    case "stock_asc":
+      result.sort((a, b) => Number(a.current_stock || 0) - Number(b.current_stock || 0));
+      break;
+    default:
+      break;
+  }
+  return result;
+}
+
+export type GrnFilterOption = { value: string; label: string };
+
+/** Distinct latest GRNs (newest first) and their suppliers, for the lookup's GRN filters. */
+export function buildGrnFilterOptions(items: ProductLookupItem[]) {
+  const grns = new Map<string, { item: ProductLookupItem; count: number }>();
+  const suppliers = new Map<string, string>();
+  for (const item of items) {
+    if (item.last_grn_id) {
+      const key = String(item.last_grn_id);
+      const entry = grns.get(key);
+      if (entry) entry.count += 1;
+      else grns.set(key, { item, count: 1 });
+    }
+    const sKey = supplierKey(item);
+    if (sKey && !suppliers.has(sKey)) {
+      suppliers.set(sKey, String(item.last_grn_supplier || "Unknown supplier"));
+    }
+  }
+  const grnOptions: GrnFilterOption[] = Array.from(grns.values())
+    .sort((a, b) => compareByLatestGrn(a.item, b.item))
+    .map(({ item, count }) => ({
+      value: String(item.last_grn_id),
+      label: [
+        item.last_grn_no || `GRN #${item.last_grn_id}`,
+        item.last_grn_date || "",
+        item.last_grn_supplier || "",
+        `${count} item${count === 1 ? "" : "s"}`,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    }));
+  const supplierOptions: GrnFilterOption[] = Array.from(suppliers.entries())
+    .map(([value, label]) => ({ value, label }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  return { grnOptions, supplierOptions };
+}
 
 type UseProductLookupOptions = {
   enabled?: boolean;
@@ -21,12 +170,7 @@ type UseProductLookupOptions = {
   supplierId?: string | number;
 };
 
-const DEFAULT_FILTERS: ProductLookupFilters = {
-  search: "",
-  type: "",
-  category: "",
-  source: "",
-};
+const DEFAULT_FILTERS: ProductLookupFilters = EMPTY_PRODUCT_LOOKUP_FILTERS;
 
 export function useProductLookup(options: UseProductLookupOptions = {}) {
   const { company } = useTenant();
@@ -82,24 +226,20 @@ export function useProductLookup(options: UseProductLookupOptions = {}) {
     };
   }, [company, enabled, refresh]);
 
-  const filteredItems = useMemo(() => {
-    const search = filters.search.trim().toLowerCase();
-    return items.filter((item) => {
-      const matchSearch = search
-        ? `${item.sku} ${item.name}`.toLowerCase().includes(search)
-        : true;
-      const matchType = filters.type ? item.type === filters.type : true;
-      const matchCategory = filters.category
-        ? String(item.category_name || "") === filters.category
-        : true;
-      const matchSource = filters.source ? item.source === filters.source : true;
-      return matchSearch && matchType && matchCategory && matchSource;
-    });
-  }, [filters, items]);
+  const filteredItems = useMemo(() => applyProductLookupFilters(items, filters), [filters, items]);
 
   useEffect(() => {
     setPage(1);
-  }, [filters.search, filters.type, filters.category, filters.source]);
+  }, [
+    filters.search,
+    filters.type,
+    filters.category,
+    filters.source,
+    filters.grnId,
+    filters.grnSupplier,
+    filters.grnWindow,
+    filters.sort,
+  ]);
 
   const totalPages = Math.max(1, Math.ceil(filteredItems.length / itemsPerPage));
   const currentPage = Math.min(page, totalPages);

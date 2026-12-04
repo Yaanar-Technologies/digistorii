@@ -6,7 +6,7 @@ import dynamic from "next/dynamic";
 import { ChevronLeftIcon, ChevronRightIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import { useTenant } from "@/context/TenantContext";
 import { apiFetch } from "@/lib/apiFetch";
-import { findProductByBarcodeOrCode, useProductLookup } from "@/hooks/useProductLookup";
+import { applyProductLookupFilters, findProductByBarcodeOrCode, useProductLookup } from "@/hooks/useProductLookup";
 import { usePagination } from "@/hooks/usePagination";
 import { attachRuleValidationListeners, getRuleValidationError } from "@/lib/formValidationRules";
 import type { ProductLookupItem } from "@/lib/product-lookup";
@@ -374,19 +374,8 @@ export default function OpeningStockPage() {
   }, [selectedItems]);
 
   const filteredLookupItems = useMemo(() => {
-    const search = lookupFilters.search.trim().toLowerCase();
     const withoutSelected = lookupItems.filter((item) => !selectedSkuSet.has(item.sku));
-    return withoutSelected.filter((item) => {
-      const matchSearch = search
-        ? `${item.sku} ${item.name}`.toLowerCase().includes(search)
-        : true;
-      const matchType = lookupFilters.type ? item.type === lookupFilters.type : true;
-      const matchCategory = lookupFilters.category
-        ? String(item.category_name || "") === lookupFilters.category
-        : true;
-      const matchSource = lookupFilters.source ? item.source === lookupFilters.source : true;
-      return matchSearch && matchType && matchCategory && matchSource;
-    });
+    return applyProductLookupFilters(withoutSelected, lookupFilters);
   }, [lookupFilters, lookupItems, selectedSkuSet]);
 
   const sortedLookupItems = useMemo(() => {
@@ -403,10 +392,12 @@ export default function OpeningStockPage() {
         if (ra !== undefined) return -1;
         if (rb !== undefined) return 1;
       }
+      // A sort chosen in the lookup (e.g. newest GRN first) wins over the default order.
+      if (lookupFilters.sort) return 0;
       if (b.product_id !== a.product_id) return b.product_id - a.product_id;
       return b.variant_id - a.variant_id;
     });
-  }, [filteredLookupItems, selectedVariantMap, scannedVariantOrder]);
+  }, [filteredLookupItems, selectedVariantMap, scannedVariantOrder, lookupFilters.sort]);
 
   const lookupTotalCount = sortedLookupItems.length;
   const lookupTotalPages = Math.max(1, Math.ceil(lookupTotalCount / lookupItemsPerPage));
