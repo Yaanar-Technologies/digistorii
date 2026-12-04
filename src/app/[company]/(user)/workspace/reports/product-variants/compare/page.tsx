@@ -33,7 +33,18 @@ type VariantCompareItem = {
   total_sold_qty: number;
   total_revenue: number;
   ecom_repeat_buyer_rate: number;
+  avg_landed_cost?: number | null;
+  avg_landed_margin_percent?: number | null;
+  old_selling_price?: number | null;
+  new_selling_price?: number | null;
+  old_margin_percent?: number | null;
+  new_margin_percent?: number | null;
+  price_changed_on?: string | null;
 };
+
+const moneyOrDash = (value: number | null | undefined) =>
+  value == null ? "-" : `₹${Number(value).toLocaleString("en-IN", { minimumFractionDigits: 2 })}`;
+const pctOrDash = (value: number | null | undefined) => (value == null ? "-" : `${Number(value).toFixed(2)}%`);
 
 function formatTodayDate(): string {
   const d = new Date();
@@ -123,6 +134,13 @@ function VariantComparisonContent() {
       rows.push(["E-Com Selling Price (₹)", ...variants.map((v) => v.ecom_selling_price)]);
     }
     rows.push(["Net Profit Margin (%)", ...variants.map((v) => `${v.profit_margin_percent}%`)]);
+    rows.push(["Avg Landed Cost (₹)", ...variants.map((v) => v.avg_landed_cost ?? "-")]);
+    rows.push(["Old Price (MRP ₹)", ...variants.map((v) => v.old_selling_price ?? "-")]);
+    rows.push(["New Price (MRP ₹)", ...variants.map((v) => v.new_selling_price ?? "-")]);
+    rows.push(["Price Changed On", ...variants.map((v) => v.price_changed_on ?? "-")]);
+    rows.push(["Margin on Old Price (% excl. GST)", ...variants.map((v) => pctOrDash(v.old_margin_percent))]);
+    rows.push(["Margin on New Price (% excl. GST)", ...variants.map((v) => pctOrDash(v.new_margin_percent))]);
+    rows.push(["Margin on Avg Landed Cost (% excl. GST)", ...variants.map((v) => pctOrDash(v.avg_landed_margin_percent))]);
     if (posAccess) {
       rows.push(["POS Sold Qty (Units)", ...variants.map((v) => v.pos_sold_qty)]);
       rows.push(["POS Revenue (₹)", ...variants.map((v) => v.pos_revenue)]);
@@ -571,6 +589,37 @@ function VariantComparisonContent() {
                   );
                 })}
               </tr>
+
+              {/* Average landed cost and old vs new price */}
+              {[
+                { label: "Avg Landed Cost", render: (v: VariantCompareItem) => moneyOrDash(v.avg_landed_cost) },
+                {
+                  label: "Old → New Price (MRP)",
+                  render: (v: VariantCompareItem) =>
+                    v.old_selling_price != null
+                      ? `${moneyOrDash(v.old_selling_price)} → ${moneyOrDash(v.new_selling_price)}`
+                      : moneyOrDash(v.new_selling_price),
+                },
+                {
+                  label: "Margin Old → New (excl. GST)",
+                  render: (v: VariantCompareItem) =>
+                    v.old_margin_percent != null
+                      ? `${pctOrDash(v.old_margin_percent)} → ${pctOrDash(v.new_margin_percent)}`
+                      : pctOrDash(v.new_margin_percent),
+                },
+                { label: "Margin on Avg Landed", render: (v: VariantCompareItem) => pctOrDash(v.avg_landed_margin_percent) },
+              ].map((metric) => (
+                <tr key={metric.label} className="hover:bg-sky-50/20">
+                  <td className="sticky left-0 z-10 bg-white py-2 px-4 font-semibold text-slate-700 border-r border-slate-200">
+                    {metric.label}
+                  </td>
+                  {variants.map((v) => (
+                    <td key={v.variant_id} className="py-2 px-4 text-slate-800 border-r border-slate-100 whitespace-nowrap">
+                      {metric.render(v)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
 
               {/* POS Sold Qty */}
               {posAccess && (

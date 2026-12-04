@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
 import { ApexOptions } from "apexcharts";
 import { useTenant } from "@/context/TenantContext";
+import VariantPriceChangePanel from "@/components/reports/VariantPriceChangePanel";
 
 const ReactApexChart = dynamic(() => import("react-apexcharts"), { ssr: false });
 
@@ -491,6 +492,9 @@ export default function VariantDeepDiveReportPage({
                 </div>
               </div>
             </div>
+
+            {/* Average landed cost and old vs new price */}
+            <VariantPriceChangePanel analysis={pricing.analysis} />
 
             {/* Active discounts on this variant */}
             {pricing.active_discounts && pricing.active_discounts.length > 0 && (
