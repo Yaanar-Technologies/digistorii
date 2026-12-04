@@ -965,7 +965,9 @@ export default function OpeningStockPage() {
                   ))}
                 </select>
               </div>
-              <div className="flex flex-col gap-2 md:flex-row md:items-center">
+              <div className="flex flex-col gap-2 md:flex-row md:items-end">
+                <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+                  Opening Qty
                 <input
                   type="number"
                   min={0}
@@ -982,9 +984,9 @@ export default function OpeningStockPage() {
                       });
                     }
                   }}
-                  placeholder="Qty"
-                  className="w-full md:w-40 border rounded-lg p-2.5 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full md:w-40 border rounded-lg p-2.5 text-sm font-normal text-gray-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
+                </label>
                 <button
                   type="button"
                   onClick={applyQtyToSelected}

@@ -116,6 +116,19 @@ export default function PurchaseItemsTable({
   const someFilteredSelected =
     filteredIds.length > 0 && filteredIds.some((id) => selectedItems.includes(id));
   const bulkBarVisible = selectedItems.length > 0;
+  // Keep the sticky table header right under the bulk bar, whatever its height (labels make it taller).
+  const bulkBarRef = useRef<HTMLDivElement | null>(null);
+  const [bulkBarHeight, setBulkBarHeight] = useState(0);
+  useEffect(() => {
+    const el = bulkBarRef.current;
+    if (!bulkBarVisible || !el) return;
+    const update = () => setBulkBarHeight(el.offsetHeight);
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [bulkBarVisible]);
 
   useEffect(() => {
     if (!headerCheckboxRef.current) return;
@@ -235,38 +248,48 @@ export default function PurchaseItemsTable({
       <div className="bg-white rounded-xl shadow overflow-x-auto">
         <div className="min-h-[420px] max-h-[420px] overflow-y-auto">
           {bulkBarVisible && (
-            <div className="sticky top-0 z-20 bg-white border-b px-4 py-3 flex flex-col lg:flex-row lg:items-center gap-3 shadow-sm">
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="number"
-                  value={bulkQty}
-                  onChange={(e) => setBulkQty(e.target.value)}
-                  placeholder="Quantity"
-                  className="border p-2 rounded w-28"
-                  disabled={!isEditable}
-                />
-                <input
-                  type="number"
-                  value={bulkRate}
-                  onChange={(e) => setBulkRate(e.target.value)}
-                  placeholder="Unit Price"
-                  className="border p-2 rounded w-32"
-                  disabled={!isEditable}
-                />
+            <div
+              ref={bulkBarRef}
+              className="sticky top-0 z-20 bg-white border-b px-4 py-3 flex flex-col lg:flex-row lg:items-end gap-3 shadow-sm"
+            >
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+                  Qty
+                  <input
+                    type="number"
+                    value={bulkQty}
+                    onChange={(e) => setBulkQty(e.target.value)}
+                    className="border p-2 rounded w-28 text-sm font-normal text-gray-800"
+                    disabled={!isEditable}
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+                  Unit Price
+                  <input
+                    type="number"
+                    value={bulkRate}
+                    onChange={(e) => setBulkRate(e.target.value)}
+                    className="border p-2 rounded w-32 text-sm font-normal text-gray-800"
+                    disabled={!isEditable}
+                  />
+                </label>
 
+                <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+                  Tax Group
                 <select
                   value={bulkTaxId}
                   onChange={(e) => setBulkTaxId(e.target.value)}
-                  className="border p-2 rounded min-w-[180px]"
+                  className="border p-2 rounded min-w-[180px] text-sm font-normal text-gray-800"
                   disabled={!isEditable}
                 >
-                  <option value="">Tax Group</option>
+                  <option value="">No change</option>
                   {allTaxes.map((tax) => (
                     <option key={tax.id} value={tax.id}>
                       {tax.tax_name}
                     </option>
                   ))}
                 </select>
+                </label>
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -290,8 +313,8 @@ export default function PurchaseItemsTable({
           )}
           <table className="w-full text-sm">
             <thead
-              className={`bg-indigo-50 text-gray-600 text-sm sticky ${bulkBarVisible ? "top-[56px]" : "top-0"
-                } z-10 shadow-sm`}
+              className="bg-indigo-50 text-gray-600 text-sm sticky z-10 shadow-sm"
+              style={{ top: bulkBarVisible ? bulkBarHeight : 0 }}
             >
               <tr className="border-t hover:bg-blue-50 transition">
                 <th className="p-3 text-sm text-center w-10">

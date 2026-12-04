@@ -568,6 +568,19 @@ export default function PricingPage() {
   };
 
   const bulkPricingVisible = selectedEntryIds.length > 0;
+  // Keep the sticky table header right under the bulk bar, whatever its height (labels make it taller).
+  const bulkPricingBarRef = useRef<HTMLDivElement | null>(null);
+  const [bulkPricingBarHeight, setBulkPricingBarHeight] = useState(0);
+  useEffect(() => {
+    const el = bulkPricingBarRef.current;
+    if (!bulkPricingVisible || !el) return;
+    const update = () => setBulkPricingBarHeight(el.offsetHeight);
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [bulkPricingVisible]);
 
   const {
     paginatedItems: lookupPaginatedItems,
@@ -1468,41 +1481,53 @@ export default function PricingPage() {
             <div className="flex-1 overflow-hidden">
               <div className="h-full overflow-auto">
                 {bulkPricingVisible && (
-                  <div className="sticky top-0 z-20 bg-white border-b px-4 py-3 flex flex-col lg:flex-row lg:items-center gap-3 shadow-sm">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        type="number"
-                        value={bulkBaseCost}
-                        onChange={(e) => setBulkBaseCost(e.target.value)}
-                        placeholder="Base Cost"
-                        className="border p-2 rounded w-28"
-                      />
-                      <input
-                        type="number"
-                        value={bulkOperationalCost}
-                        onChange={(e) => setBulkOperationalCost(e.target.value)}
-                        placeholder="Operational Cost"
-                        className="border p-2 rounded w-36"
-                      />
-                      <input
-                        type="number"
-                        value={bulkMarginValue}
-                        onChange={(e) => setBulkMarginValue(e.target.value)}
-                        placeholder="Margin Value"
-                        className="border p-2 rounded w-28"
-                      />
-                      <select
-                        value={bulkTaxId}
-                        onChange={(e) => setBulkTaxId(e.target.value)}
-                        className="border p-2 rounded w-32"
-                      >
-                        <option value="">No Tax</option>
-                        {taxOptions.map((tax) => (
-                          <option key={tax.id} value={String(tax.id)}>
-                            {tax.tax_name} ({tax.total_percentage}%)
-                          </option>
-                        ))}
-                      </select>
+                  <div
+                    ref={bulkPricingBarRef}
+                    className="sticky top-0 z-20 bg-white border-b px-4 py-3 flex flex-col lg:flex-row lg:items-end gap-3 shadow-sm"
+                  >
+                    <div className="flex flex-wrap items-end gap-2">
+                      <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+                        Base Cost
+                        <input
+                          type="number"
+                          value={bulkBaseCost}
+                          onChange={(e) => setBulkBaseCost(e.target.value)}
+                          className="border p-2 rounded w-28 text-sm font-normal text-gray-800"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+                        Operational Cost
+                        <input
+                          type="number"
+                          value={bulkOperationalCost}
+                          onChange={(e) => setBulkOperationalCost(e.target.value)}
+                          className="border p-2 rounded w-36 text-sm font-normal text-gray-800"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1 text-xs font-medium text-gray-600" title="Applied in each row's own margin type (% or ₹)">
+                        Margin (% or ₹ per row)
+                        <input
+                          type="number"
+                          value={bulkMarginValue}
+                          onChange={(e) => setBulkMarginValue(e.target.value)}
+                          className="border p-2 rounded w-36 text-sm font-normal text-gray-800"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+                        Tax
+                        <select
+                          value={bulkTaxId}
+                          onChange={(e) => setBulkTaxId(e.target.value)}
+                          className="border p-2 rounded w-40 text-sm font-normal text-gray-800"
+                        >
+                          <option value="">No change</option>
+                          {taxOptions.map((tax) => (
+                            <option key={tax.id} value={String(tax.id)}>
+                              {tax.tax_name} ({tax.total_percentage}%)
+                            </option>
+                          ))}
+                        </select>
+                      </label>
                     </div>
                     <div className="flex items-center gap-2">
                       <button
@@ -1524,8 +1549,8 @@ export default function PricingPage() {
                 )}
                 <table className="min-w-full text-left text-sm">
                   <thead
-                    className={`bg-gray-50 text-gray-600 sticky ${bulkPricingVisible ? "top-[56px]" : "top-0"
-                      } z-10`}
+                    className="bg-gray-50 text-gray-600 sticky z-10"
+                    style={{ top: bulkPricingVisible ? bulkPricingBarHeight : 0 }}
                   >
                     <tr>
                       <th className="px-3 py-2 text-center w-10">
