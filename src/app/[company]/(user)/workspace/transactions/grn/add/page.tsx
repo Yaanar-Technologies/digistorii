@@ -532,6 +532,11 @@ export default function GRNForm() {
             });
             const data = await res.json();
             if (!data.success) throw new Error(data.error || "Failed to save grn");
+            // New GRN posted to stock: open it with the price-tag print window, copies = qty received
+            if (!grnNo && data.grn_id && data.posted_to_stock) {
+                router.push(`/${company}/workspace/transactions/grn/view?id=${data.grn_id}&printTags=1`);
+                return;
+            }
             router.push(`/${company}/workspace/transactions/grn`);
         } catch (err: any) {
             console.error("Save GRN Error:", err);
