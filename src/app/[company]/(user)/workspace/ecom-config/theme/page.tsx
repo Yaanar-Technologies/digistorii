@@ -2519,7 +2519,8 @@ export default function ThemeCustomizationPage() {
         onAddSelected={handleSaveVariantSelection}
         title={`Select Carousel Product Variants (Max: ${modalMaxLimit})`}
         maxSelection={modalMaxLimit}
-        items={productLookup.items}
+        items={productLookup.paginatedItems}
+        allItems={productLookup.items}
         loading={productLookup.loading}
         filters={productLookup.filters}
         onFiltersChange={productLookup.setFilters}

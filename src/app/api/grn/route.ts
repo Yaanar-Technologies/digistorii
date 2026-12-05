@@ -326,6 +326,8 @@ GROUP BY pd.purchase_id;
       success: true,
       message: "GRN saved successfully",
       grn_no: grnNo,
+      grn_id: grnId,
+      posted_to_stock: isFinalStatus(statusValue),
     });
   } catch (err: any) {
     await client.query("ROLLBACK");

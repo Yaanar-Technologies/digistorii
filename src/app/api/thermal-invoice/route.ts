@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Pool } from "pg";
 import { getTenantSchema } from "@/lib/tenant";
+import { loadBillReturnInfo } from "@/lib/salesReturns";
+import { loadPosBillSettings } from "@/lib/posBillSettingsServer";
+import { loadRefundPolicy } from "@/lib/customerWallet";
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
 });
@@ -77,7 +80,28 @@ export async function GET(request: NextRequest) {
       actual_amount: parseFloat(row.actual_amount || 0),
       return_change: parseFloat(row.return_change || 0)
     }));
+    // Return / exchange details (credit note) and bill print settings; optional, never block printing
+    let returnInfo = null;
+    let billSettings = null;
+    let returnPolicyText = "";
+    try {
+      const idRes = await pool.query(`SELECT id FROM ${schema}.sales_header WHERE sales_no = $1 LIMIT 1`, [salesNo]);
+      const salesHeaderId = Number(idRes.rows[0]?.id);
+      if (salesHeaderId) returnInfo = await loadBillReturnInfo(pool, schema, salesHeaderId);
+    } catch (e) {
+      console.warn("Thermal invoice: return info unavailable", e);
+    }
+    try {
+      billSettings = await loadPosBillSettings(pool, schema);
+      returnPolicyText = (await loadRefundPolicy(pool, schema)).returnPolicyText;
+    } catch (e) {
+      console.warn("Thermal invoice: bill settings unavailable", e);
+    }
+
     return NextResponse.json({
+      returnInfo,
+      billSettings,
+      returnPolicyText,
       company: {
         company_name: companyData.company_name,
         gst_number: companyData.gst_number,

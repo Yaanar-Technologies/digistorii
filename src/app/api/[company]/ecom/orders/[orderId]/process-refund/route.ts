@@ -10,6 +10,14 @@ import {
   transitionPaymentStatus,
   OrderTransitionError,
 } from "@/lib/orderStateMachine";
+import { creditWallet, ensureWalletSchema, loadRefundPolicy } from "@/lib/customerWallet";
+
+class GatewayRefundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GatewayRefundError";
+  }
+}
 
 interface ProcessRefundRequestBody {
   returnId?: number;
@@ -52,6 +60,23 @@ export async function POST(
 
     await client.query("BEGIN");
     inTransaction = true;
+
+    // Refund policy (Settings): "wallet_only" sends online refunds to the customer's wallet
+    // unless staff explicitly choose another method for this return.
+    await ensureWalletSchema(client, schema);
+    const refundPolicy = await loadRefundPolicy(client, schema);
+    const refundMethod: ProcessRefundRequestBody["refundMethod"] =
+      body.refundMethod || (refundPolicy.ecomMode === "wallet_only" ? "store_credit" : undefined);
+    const refundColumnRes = await client.query(
+      `SELECT 1 FROM information_schema.columns
+       WHERE table_schema = $1 AND table_name = 'order_returns' AND column_name = 'refund_method' LIMIT 1`,
+      [schema]
+    );
+    if (!refundColumnRes.rowCount) {
+      await client.query(
+        `ALTER TABLE "${schema}".order_returns ADD COLUMN IF NOT EXISTS refund_method VARCHAR(30)`
+      );
+    }
 
     // 1. Fetch Return Record
     let returnQuery = `
@@ -184,7 +209,7 @@ export async function POST(
     // 5. Payment Gateway or Store Credit Refund Execution
     const isPrepaid = order.payment_method !== "cod";
 
-    if (isPrepaid && body.refundMethod !== "store_credit" && body.refundMethod !== "manual_bank_transfer") {
+    if (isPrepaid && refundMethod !== "store_credit" && refundMethod !== "manual_bank_transfer") {
       // Look up captured payment
       const paymentRes = await client.query(
         `SELECT id, gateway, gateway_payment_id, amount
@@ -247,8 +272,12 @@ export async function POST(
             );
           } catch (gatewayErr: any) {
             console.error("[Process Refund] Razorpay refund API failed:", gatewayErr);
-            // Fall back to recorded manual/pending refund
-            refundGatewayId = `MANUAL-FALLBACK-${Date.now()}`;
+            // Do not mark the order refunded when the money did not move: undo everything and report it.
+            const reason =
+              gatewayErr?.error?.description || gatewayErr?.message || "the payment gateway rejected the refund";
+            throw new GatewayRefundError(
+              `Razorpay refund failed: ${reason}. Nothing was changed. Retry, or choose bank transfer or store credit.`
+            );
           }
         }
       }
@@ -257,13 +286,30 @@ export async function POST(
     if (!refundGatewayId) {
       // COD or Manual / Store Credit
       const refundPrefix =
-        body.refundMethod === "store_credit"
+        refundMethod === "store_credit"
           ? "STORE-CREDIT-"
           : order.payment_method === "cod"
           ? "COD-REFUND-"
           : "MANUAL-REFUND-";
       refundGatewayId = `${refundPrefix}${order.order_no}-${Date.now().toString().slice(-6)}`;
       refundProcessedSuccessfully = true;
+
+      // Store credit: actually credit the customer's wallet (idempotent per return)
+      if (refundMethod === "store_credit") {
+        const walletCustomerId = Number(returnRecord.customer_id || order.customer_id);
+        if (!walletCustomerId) {
+          throw new GatewayRefundError("This order has no customer account, so store credit can't be given.");
+        }
+        await creditWallet(client, schema, {
+          customerId: walletCustomerId,
+          amount: targetRefundAmount,
+          source: "ecom_return",
+          refType: "order_return",
+          refId: returnRecord.id,
+          note: `Return #${returnRecord.id} on order ${order.order_no}`,
+          createdBy: staffUsername,
+        });
+      }
     }
 
     // 6. Transition Order State to 'returned' then 'refunded'
@@ -301,6 +347,27 @@ export async function POST(
        WHERE id = $4`,
       [refundGatewayId, targetRefundAmount, body.qcNotes || "QC Passed and items restocked", returnRecord.id]
     );
+    await client.query(`UPDATE "${schema}".order_returns SET refund_method = $1 WHERE id = $2`, [
+      refundMethod === "store_credit"
+        ? "store_credit"
+        : refundMethod === "manual_bank_transfer"
+          ? "manual_bank_transfer"
+          : order.payment_method === "cod"
+            ? "cod_manual"
+            : "gateway",
+      returnRecord.id,
+    ]);
+
+    // Statutory GST credit note for the accepted return (it was only generated on QC failure before).
+    // A savepoint keeps a credit-note problem from aborting the refund transaction.
+    await client.query("SAVEPOINT credit_note");
+    try {
+      await generateCreditNoteForReturn(client, schema, returnRecord.id, orderId);
+      await client.query("RELEASE SAVEPOINT credit_note");
+    } catch (cnErr) {
+      await client.query("ROLLBACK TO SAVEPOINT credit_note");
+      console.warn("[Process Refund] Credit note generation notice:", cnErr instanceof Error ? cnErr.message : cnErr);
+    }
 
     // 8. Add Audit Order Note
     await client.query(
@@ -329,6 +396,9 @@ export async function POST(
   } catch (err: any) {
     if (inTransaction) {
       await client.query("ROLLBACK");
+    }
+    if (err instanceof GatewayRefundError) {
+      return NextResponse.json({ success: false, error: err.message }, { status: 502 });
     }
     if (err instanceof OrderTransitionError || err.name === "OrderTransitionError") {
       return NextResponse.json({ success: false, error: err.message }, { status: 409 });

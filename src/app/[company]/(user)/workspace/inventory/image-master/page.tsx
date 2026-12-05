@@ -517,57 +517,69 @@ export default function ImageMasterPage() {
       ) : null}
 
       <div className="space-y-4">
-        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-gray-200 bg-white p-4">
-          <div className="text-sm font-semibold text-gray-700">Bulk Assign</div>
+        <div className="flex flex-wrap items-end gap-3 rounded-xl border border-gray-200 bg-white p-4">
+          <div className="text-sm font-semibold text-gray-700 pb-1.5">Bulk Assign</div>
 
+          <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+            Category
           <select
             value={bulkCategory}
             onChange={(e) => setBulkCategory(e.target.value)}
-            className="border rounded-md px-2 py-1 text-sm"
+            className="border rounded-md px-2 py-1 text-sm font-normal text-gray-800"
           >
-            <option value="">Category</option>
+            <option value="">No change</option>
             {flatCategories.map((cat) => (
               <option key={cat.id} value={cat.id}>
                 {cat.path}
               </option>
             ))}
           </select>
+          </label>
 
+          <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+            Material
           <select
             value={bulkMaterial}
             onChange={(e) => setBulkMaterial(e.target.value)}
-            className="border rounded-md px-2 py-1 text-sm"
+            className="border rounded-md px-2 py-1 text-sm font-normal text-gray-800"
           >
-            <option value="">Material</option>
+            <option value="">No change</option>
             {materials.map((mat) => (
               <option key={mat.id} value={mat.id}>
                 {mat.material_code} - {mat.material_name}
               </option>
             ))}
           </select>
+          </label>
 
+          <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+            UOM
           <select
             value={bulkUom}
             onChange={(e) => setBulkUom(e.target.value)}
-            className="border rounded-md px-2 py-1 text-sm"
+            className="border rounded-md px-2 py-1 text-sm font-normal text-gray-800"
           >
-            <option value="">UOM</option>
+            <option value="">No change</option>
             {uoms.map((uom) => (
               <option key={uom.id} value={uom.id}>
                 {uom.uom_code} - {uom.uom_name}
               </option>
             ))}
           </select>
+          </label>
 
+          <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+            Source
           <select
             value={bulkSource}
             onChange={(e) => setBulkSource(e.target.value)}
-            className="border rounded-md px-2 py-1 text-sm"
+            className="border rounded-md px-2 py-1 text-sm font-normal text-gray-800"
           >
-            <option value="">Source</option>
+            <option value="">No change</option>
             <option value="vendor">Vendor</option>
             <option value="own">Own</option>
           </select>
+          </label>
 
           <button
             onClick={applyBulk}

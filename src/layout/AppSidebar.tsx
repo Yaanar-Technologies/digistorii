@@ -122,6 +122,7 @@ const navItems: NavItem[] = [
       { name: "Stock Ledger", path: "/workspace/reports/stock-ledger-report", pro: false },
       { name: "PO Summary Report", path: "/workspace/reports/po-summary-report", pro: false },
       { name: "PO Items Report", path: "/workspace/reports/po-items-report", pro: false },
+      { name: "Credit Note Report", path: "/workspace/reports/credit-note-report", pro: false },
     ],
   },
   {

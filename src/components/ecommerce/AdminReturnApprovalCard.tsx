@@ -77,6 +77,25 @@ export function AdminReturnApprovalCard({
   const [qcNotes, setQcNotes] = useState("Items received in original condition. Passed QC.");
   const [refundAmount, setRefundAmount] = useState(totalAmount || 0);
   const [refundMethod, setRefundMethod] = useState<"gateway" | "store_credit" | "manual_bank_transfer">("gateway");
+  // Store refund policy (Settings > Refund policy): wallet_only pre-selects store credit
+  const [walletOnlyPolicy, setWalletOnlyPolicy] = useState(false);
+  useEffect(() => {
+    if (!company) return;
+    let active = true;
+    fetch(`/api/${company}/refund-policy`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data?.success) return;
+        if (data.policy?.ecomMode === "wallet_only") {
+          setWalletOnlyPolicy(true);
+          setRefundMethod("store_credit");
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [company]);
 
   const fetchReturns = async () => {
     try {
@@ -447,9 +466,14 @@ export function AdminReturnApprovalCard({
                     className="w-full text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 p-2"
                   >
                     <option value="gateway">Payment Gateway (Razorpay Auto)</option>
-                    <option value="store_credit">Store Credit / Wallet Note</option>
+                    <option value="store_credit">Store Credit (customer wallet)</option>
                     <option value="manual_bank_transfer">Manual Bank Transfer / Cash</option>
                   </select>
+                  {walletOnlyPolicy && (
+                    <p className="mt-1 text-[11px] text-amber-700">
+                      Store policy is &quot;no refund&quot;: the value goes to the customer&apos;s wallet for future orders.
+                    </p>
+                  )}
                 </div>
 
                 <div>

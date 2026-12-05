@@ -24,6 +24,7 @@ const CategorySelect = dynamic(() => import("../components/CategorySelect"));
 const VariantBarcodePrintModal = dynamic(
   () => import("../components/VariantBarcodePrintModal")
 );
+const ProductTagPrintModal = dynamic(() => import("@/components/product-tags/ProductTagPrintModal"));
 
 // import CategorySelect from "../components/CategorySelect";
 type Variant = {
@@ -237,6 +238,8 @@ export function ProductForm({
   const [printModalOpen, setPrintModalOpen] = useState(false);
   const [printTitle, setPrintTitle] = useState("Barcode Labels");
   const [printVariants, setPrintVariants] = useState<Variant[]>([]);
+  // Product price tags (MRP, barcode, legal details): variant ids to print, null = closed
+  const [tagVariantIds, setTagVariantIds] = useState<number[] | null>(null);
   const [variantBarcodeErrors, setVariantBarcodeErrors] = useState<Record<number, string>>({});
 
   const variantStatusOptions: { value: VariantStatus; label: string }[] = [
@@ -1260,6 +1263,20 @@ export function ProductForm({
                   Print All Barcodes
                 </button>
               ) : null}
+              {variants.some((variant) => Boolean(variant.id)) ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setTagVariantIds(
+                      variants.filter((variant) => Boolean(variant.id)).map((variant) => Number(variant.id))
+                    )
+                  }
+                  className="rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-700 hover:bg-gray-50"
+                  title="Print price tags with MRP, barcode and legal details"
+                >
+                  Print Price Tags
+                </button>
+              ) : null}
               {!readOnly ? (
                 <button
                   type="button"
@@ -1488,6 +1505,16 @@ export function ProductForm({
                                 </span>
                               </button>
                             ) : null}
+                            {variant.id ? (
+                              <button
+                                type="button"
+                                onClick={() => setTagVariantIds([Number(variant.id)])}
+                                className="rounded border border-gray-200 px-2 py-1 text-xs text-gray-600 hover:bg-gray-50"
+                                title="Print price tag"
+                              >
+                                Tag
+                              </button>
+                            ) : null}
                           </div>
                         </td>
                       ) : null}
@@ -1505,6 +1532,13 @@ export function ProductForm({
           variants={printVariants}
           productName={name}
           title={printTitle}
+        />
+        <ProductTagPrintModal
+          open={tagVariantIds !== null}
+          onClose={() => setTagVariantIds(null)}
+          company={company}
+          source={{ variantIds: tagVariantIds || [] }}
+          title={name ? `Price Tags · ${name}` : "Print Price Tags"}
         />
 
         {productType === "finished_good" ? (

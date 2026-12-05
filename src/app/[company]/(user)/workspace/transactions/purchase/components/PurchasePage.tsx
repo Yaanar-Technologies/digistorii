@@ -1245,6 +1245,7 @@ export default function PurchasePage() {
         isEditable={isEditable}
         errorMessage={popupError}
         items={lookupPaginatedItems}
+        allItems={lookupItems}
         loading={lookupLoading || pageLoading}
         filters={lookupFilters}
         onFiltersChange={(next) => {
