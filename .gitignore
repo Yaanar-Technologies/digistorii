@@ -1,6 +1,8 @@
 node_modules/
+.env.local
 .env
 .env.*
+!.env.example
 dist/
 build/
 .DS_Store
@@ -11,4 +13,3 @@ node_modules
 *.tsbuildinfo
 src/components/sampletemplate/
 prompts/
-!.env.example

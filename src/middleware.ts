@@ -33,12 +33,58 @@ const PUBLIC_API_PREFIXES = [
 // Exact paths only (sub-paths stay protected). /api/company returns just the display name for login pages.
 const INTERNAL_ORIGIN = `http://127.0.0.1:${process.env.PORT || 3000}`;
 
-function getInternalOrigin(req: NextRequest): string {
-  const host = req.headers.get("host") || "";
-  if (host.includes("localhost") || host.includes("127.0.0.1")) {
-    return req.nextUrl.origin;
+function getInternalOrigins(req: NextRequest): string[] {
+  const host = (req.headers.get("host") || "").trim();
+  const isLocalHost =
+    host.startsWith("localhost") ||
+    host.startsWith("127.0.0.1") ||
+    host.startsWith("[::1]");
+
+  if (isLocalHost) {
+    const portMatch = host.match(/:(\d+)$/);
+    const candidates: string[] = [];
+    if (portMatch) {
+      candidates.push(`http://127.0.0.1:${portMatch[1]}`);
+    }
+    const hostOrigin = `http://${host}`;
+    if (!candidates.includes(hostOrigin)) {
+      candidates.push(hostOrigin);
+    }
+    return candidates;
   }
-  return INTERNAL_ORIGIN;
+
+  return [INTERNAL_ORIGIN];
+}
+
+async function fetchResolveTenant(req: NextRequest, queryString: string) {
+  const origins = getInternalOrigins(req);
+  let lastError: unknown = null;
+
+  for (const origin of origins) {
+    try {
+      const res = await fetch(`${origin}/api/resolve-tenant?${queryString}`, {
+        cache: "no-store",
+      });
+      if (!res.ok) return null;
+      const body = await res.json();
+      return body.success
+        ? {
+          companyId: String(body.company_id),
+          schemaName: String(body.schema_name),
+          tenant: String(body.subdomain_url),
+          isStorefrontBlocked: Boolean(body.is_storefront_blocked),
+          subscriptionState: String(body.subscription_state || "ACTIVE"),
+        }
+        : null;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  if (lastError) {
+    console.error("Middleware resolve-tenant fetch failed:", lastError);
+  }
+  return null;
 }
 
 const PUBLIC_API_EXACT = ["/api/company"];
@@ -49,25 +95,7 @@ const ONBOARDING_API_PREFIXES = ["/api/currencies", "/api/user-responsibilities"
 const TRUSTED_TENANT_HEADERS = ["x-tenant", "x-schema-name", "x-company-id", "x-user-name"];
 
 async function resolveTenantBySlug(req: NextRequest, slug: string) {
-  try {
-    const origin = getInternalOrigin(req);
-    const res = await fetch(`${origin}/api/resolve-tenant?subdomain=${encodeURIComponent(slug)}`, {
-      cache: "no-store",
-    });
-    if (!res.ok) return null;
-    const body = await res.json();
-    return body.success
-      ? {
-        companyId: String(body.company_id),
-        schemaName: String(body.schema_name),
-        tenant: String(body.subdomain_url),
-        isStorefrontBlocked: Boolean(body.is_storefront_blocked),
-        subscriptionState: String(body.subscription_state || "ACTIVE"),
-      }
-      : null;
-  } catch {
-    return null;
-  }
+  return fetchResolveTenant(req, `subdomain=${encodeURIComponent(slug)}`);
 }
 
 function jsonError(status: number, error: string) {
@@ -110,13 +138,13 @@ async function handleApi(req: NextRequest) {
     (await verifySession<StaffSessionPayload>(req.cookies.get(STAFF_COOKIE_NAME)?.value, "staff")) ||
     (await verifySession<StaffSessionPayload>(req.cookies.get("admin_user")?.value, "staff"));
 
-  let company = staff?.company_name ? String(staff.company_name).toLowerCase() : "";
+  let company = String(staff?.subdomain_url || staff?.company_name || "").trim().toLowerCase();
   if (!staff && ONBOARDING_API_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`))) {
     const onboarding = await verifySession<OnboardingSessionPayload>(
       req.cookies.get(ONBOARDING_COOKIE_NAME)?.value,
       "onboarding"
     );
-    company = onboarding?.company ? String(onboarding.company).toLowerCase() : "";
+    company = onboarding?.company ? String(onboarding.company).trim().toLowerCase() : "";
   }
   if (!company) return jsonError(401, "Unauthorized: sign in required mid.");
 
@@ -174,23 +202,16 @@ export async function middleware(req: NextRequest) {
 
   if (isCustomDomain) {
     // 1. If it's a custom domain, look up by hostname
-    try {
-      const origin = getInternalOrigin(req);
-      const res = await fetch(`${origin}/api/resolve-tenant?host=${encodeURIComponent(domainInfo.hostname)}`, {
-        cache: "no-store",
-      });
-      if (res.ok) {
-        const body = await res.json();
-        if (body.success) {
-          companyId = String(body.company_id);
-          schemaName = body.schema_name;
-          tenant = body.subdomain_url;
-          isStorefrontBlocked = Boolean(body.is_storefront_blocked);
-          subscriptionState = String(body.subscription_state || "ACTIVE");
-        }
-      }
-    } catch (e) {
-      console.error("Middleware custom domain resolution failed:", e);
+    const resolved = await fetchResolveTenant(
+      req,
+      `host=${encodeURIComponent(domainInfo.hostname)}`
+    );
+    if (resolved) {
+      companyId = resolved.companyId;
+      schemaName = resolved.schemaName;
+      tenant = resolved.tenant;
+      isStorefrontBlocked = resolved.isStorefrontBlocked;
+      subscriptionState = resolved.subscriptionState;
     }
   } else {
     // 2. Platform root or local path routing (e.g., localhost:3000/tanviboutique or testdigistorii.workpro.cloud/tanviboutique)
@@ -204,23 +225,13 @@ export async function middleware(req: NextRequest) {
     }
 
     if (subdomain && !isReservedSlug(subdomain)) {
-      try {
-        const origin = getInternalOrigin(req);
-        const res = await fetch(`${origin}/api/resolve-tenant?subdomain=${encodeURIComponent(subdomain)}`, {
-          cache: "no-store",
-        });
-        if (res.ok) {
-          const body = await res.json();
-          if (body.success) {
-            companyId = String(body.company_id);
-            schemaName = body.schema_name;
-            tenant = body.subdomain_url;
-            isStorefrontBlocked = Boolean(body.is_storefront_blocked);
-            subscriptionState = String(body.subscription_state || "ACTIVE");
-          }
-        }
-      } catch (e) {
-        console.error("Middleware tenant resolution failed:", e);
+      const resolved = await resolveTenantBySlug(req, subdomain);
+      if (resolved) {
+        companyId = resolved.companyId;
+        schemaName = resolved.schemaName;
+        tenant = resolved.tenant;
+        isStorefrontBlocked = resolved.isStorefrontBlocked;
+        subscriptionState = resolved.subscriptionState;
       }
     }
   }
@@ -438,7 +449,8 @@ export async function middleware(req: NextRequest) {
   // ADMIN ROUTES
   if (effectivePathname.startsWith(`/${company}/admin`)) {
     const adminUser = await verifySession<StaffSessionPayload>(adminCookie, "staff");
-    if (!adminUser || adminUser?.company_name !== company) {
+    const adminSlug = String(adminUser?.subdomain_url || adminUser?.company_name || "").trim().toLowerCase();
+    if (!adminUser || adminSlug !== company.toLowerCase()) {
       return NextResponse.redirect(new URL(`/${company}/admin/login`, req.url));
     }
     const adminPath = effectivePathname.slice(`/${company}`.length);
@@ -456,7 +468,8 @@ export async function middleware(req: NextRequest) {
   // USER ROUTES
   if (effectivePathname.startsWith(`/${company}/workspace`)) {
     const currentUser = await verifySession<StaffSessionPayload>(userCookie, "staff");
-    if (!currentUser || currentUser?.company_name !== company) {
+    const userSlug = String(currentUser?.subdomain_url || currentUser?.company_name || "").trim().toLowerCase();
+    if (!currentUser || userSlug !== company.toLowerCase()) {
       return NextResponse.redirect(new URL(`/${company}/workspace/login`, req.url));
     }
     const userPath = effectivePathname.slice(`/${company}`.length);

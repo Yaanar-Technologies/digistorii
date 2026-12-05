@@ -1285,24 +1285,15 @@ export default function OnboardingWizard({
                   <div className="grid md:grid-cols-2 gap-6">
                     <div>
                       <p className="text-sm text-gray-500 font-medium">Country</p>
-                      <p className="text-lg font-semibold text-gray-900">India</p>
+                      <p className="text-lg font-semibold text-gray-900">{businessSettings.country || "India"}</p>
                     </div>
-                  )}
                   </div>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={handlePhoneVerifiedStep}
-                disabled={saving || !phoneVerified}
-                className="rounded-lg bg-blue-600 px-5 py-3 text-white font-semibold hover:bg-blue-700 disabled:opacity-70"
-              >
-                {saving ? "Saving..." : "Continue to Payment →"}
-              </button>
             </div>
-          )}
-
-          {currentStep === 3 && (
+          ) : (
+            <>
+          {currentStep === 1 && (
             <Pricing
               mode="onboarding"
               selectedPlanId={selectedPlan?.plan_id || initialPlanId || null}
@@ -1317,9 +1308,9 @@ export default function OnboardingWizard({
               loading={saving}
             />
           )}
-          {currentStep === 4 && (
+          {currentStep === 2 && (
             <form onSubmit={handleBusinessSubmit} className="space-y-6 bg-white p-6 rounded-xl shadow">
-              <h2 className="text-2xl font-bold text-gray-900">Step 4: Business Setup</h2>
+              <h2 className="text-2xl font-bold text-gray-900">Step 2: Business Setup</h2>
               <div className="grid md:grid-cols-3 gap-6">
                 <div>
                   <label className={formLabelClass}>Country <span className="text-red-500">*</span></label>
@@ -1640,10 +1631,10 @@ export default function OnboardingWizard({
               )}
             </div>
           )}
-        </>
+            </>
           )}
+        </div>
+      </main>
     </div>
-      </main >
-    </div >
   );
 }
