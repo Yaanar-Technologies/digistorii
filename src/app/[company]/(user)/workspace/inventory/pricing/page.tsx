@@ -6,7 +6,11 @@ import { apiFetch } from "@/lib/apiFetch";
 import ProductLookupModal from "@/components/product/ProductLookupModal";
 import { usePagination } from "@/hooks/usePagination";
 import { useNotify } from "@/hooks/useNotify";
-import { useProductLookup } from "@/hooks/useProductLookup";
+import {
+  findProductByBarcodeOrCode,
+  paginateLookupSelectedFirst,
+  useProductLookup,
+} from "@/hooks/useProductLookup";
 import type { ProductLookupItem } from "@/lib/product-lookup";
 import Link from "next/link";
 import {
@@ -175,15 +179,13 @@ export default function PricingPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const {
     items: lookupItems,
+    filteredItems: lookupFilteredItems,
     loading: lookupLoading,
     filters: lookupFilters,
     setFilters: setLookupFilters,
     page: lookupPage,
     setPage: setLookupPage,
-    totalPages: lookupTotalPages,
     itemsPerPage: lookupItemsPerPage,
-    paginatedItems: lookupPaginatedItems,
-    totalCount: lookupTotalCount,
     categoryOptions: lookupCategoryOptions,
     resetFilters: resetLookupFilters,
   } = useProductLookup({ enabled: Boolean(company) });
@@ -209,7 +211,6 @@ export default function PricingPage() {
   const [selectedVariantMap, setSelectedVariantMap] = useState<Record<string, boolean>>({});
 
   const [effectiveDate, setEffectiveDate] = useState(todayYyyyMmDd());
-  const [expiresAt, setExpiresAt] = useState("");
   const [entryRows, setEntryRows] = useState<EntryRow[]>([]);
   const [marginType, setMarginType] = useState<"percentage" | "amount">("percentage");
   const [editingRow, setEditingRow] = useState<ActivePricingRow | null>(null);
@@ -220,7 +221,6 @@ export default function PricingPage() {
   const [editTaxId, setEditTaxId] = useState("");
   const [editTaxPercent, setEditTaxPercent] = useState("0");
   const [editEffectiveDate, setEditEffectiveDate] = useState(todayYyyyMmDd());
-  const [editExpiresAt, setEditExpiresAt] = useState("");
   const [taxOptions, setTaxOptions] = useState<
     Array<{ id: number; tax_name: string; total_percentage: number }>
   >([]);
@@ -234,6 +234,9 @@ export default function PricingPage() {
   const [bulkTaxId, setBulkTaxId] = useState("");
   const entryHeaderCheckboxRef = useRef<HTMLInputElement>(null);
   const [useLastPurchasePrice, setUseLastPurchasePrice] = useState(false);
+  const [fetchingLastPurchasePrices, setFetchingLastPurchasePrices] = useState(false);
+  const [lookupBarcodeValue, setLookupBarcodeValue] = useState("");
+  const [scannedVariantOrder, setScannedVariantOrder] = useState<string[]>([]);
 
   async function loadPricing() {
     setLoading(true);
@@ -379,6 +382,7 @@ export default function PricingPage() {
   async function fetchLatestPurchasePricesForEntries(ids: number[]) {
     if (ids.length === 0) return {};
     try {
+      setFetchingLastPurchasePrices(true);
       const response = await apiFetch("/api/pricing/latest-purchase-price", company, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -390,27 +394,44 @@ export default function PricingPage() {
       }
     } catch (err) {
       console.error("Failed to fetch latest purchase prices", err);
+    } finally {
+      setFetchingLastPurchasePrices(false);
     }
     return {};
   }
 
-  useEffect(() => {
-    if (useLastPurchasePrice && entryRows.length > 0) {
-      const idsToFetch = entryRows.map((r) => Number(r.variant_id));
-      fetchLatestPurchasePricesForEntries(idsToFetch).then((prices) => {
-        if (!prices) return;
-        setEntryRows((prev) =>
-          prev.map((row) => {
-            const key = String(row.variant_id);
-            if (prices[key] !== undefined) {
-              return { ...row, base_cost: String(prices[key]) };
-            }
-            return row;
-          })
-        );
+  async function applyLatestPurchasePricesNow(rowsToFill: EntryRow[]) {
+    if (rowsToFill.length === 0) return;
+    const idsToFetch = rowsToFill.map((r) => Number(r.variant_id));
+    const prices = await fetchLatestPurchasePricesForEntries(idsToFetch);
+    if (!prices) return;
+    setEntryRows((prev) =>
+      prev.map((row) => {
+        const key = String(row.variant_id);
+        if (prices[key] !== undefined) {
+          return { ...row, base_cost: String(prices[key]) };
+        }
+        return row;
+      })
+    );
+  }
+
+  function handleUseLastPurchasePriceToggle(checked: boolean) {
+    setUseLastPurchasePrice(checked);
+    if (!checked) return;
+
+    if (entryRows.length > 0) {
+      void applyLatestPurchasePricesNow(entryRows);
+    }
+    if (editModalOpen && editingRow) {
+      void fetchLatestPurchasePricesForEntries([Number(editingRow.variant_id)]).then((prices) => {
+        const key = String(editingRow.variant_id);
+        if (prices && prices[key] !== undefined) {
+          setEditBaseCost(String(prices[key]));
+        }
       });
     }
-  }, [useLastPurchasePrice]);
+  }
 
   useEffect(() => {
     if (!company) return;
@@ -547,21 +568,50 @@ export default function PricingPage() {
   };
 
   const bulkPricingVisible = selectedEntryIds.length > 0;
+  // Keep the sticky table header right under the bulk bar, whatever its height (labels make it taller).
+  const bulkPricingBarRef = useRef<HTMLDivElement | null>(null);
+  const [bulkPricingBarHeight, setBulkPricingBarHeight] = useState(0);
+  useEffect(() => {
+    const el = bulkPricingBarRef.current;
+    if (!bulkPricingVisible || !el) return;
+    const update = () => setBulkPricingBarHeight(el.offsetHeight);
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [bulkPricingVisible]);
 
-  const allFilteredSelected =
-    lookupPaginatedItems.length > 0 &&
-    lookupPaginatedItems.every((row) => selectedVariantMap[String(row.variant_id)]);
+  const {
+    paginatedItems: lookupPaginatedItems,
+    totalPages: lookupTotalPages,
+    totalCount: lookupTotalCount,
+    currentPage: lookupCurrentPage,
+  } = useMemo(
+    () =>
+      paginateLookupSelectedFirst(
+        lookupFilteredItems,
+        (row) => Boolean(selectedVariantMap[String(row.variant_id)]),
+        lookupPage,
+        lookupItemsPerPage,
+        scannedVariantOrder
+      ),
+    [lookupFilteredItems, selectedVariantMap, lookupPage, lookupItemsPerPage, scannedVariantOrder]
+  );
 
   function toggleSelectAll(checked: boolean, rowsToToggle: ProductLookupItem[]) {
-    if (!checked) {
-      setSelectedVariantMap({});
-      return;
-    }
-    const map: Record<string, boolean> = {};
-    rowsToToggle.forEach((row) => {
-      map[String(row.variant_id)] = true;
+    setSelectedVariantMap((prev) => {
+      const next = { ...prev };
+      rowsToToggle.forEach((row) => {
+        const key = String(row.variant_id);
+        if (checked) {
+          next[key] = true;
+        } else {
+          delete next[key];
+        }
+      });
+      return next;
     });
-    setSelectedVariantMap(map);
   }
 
   function toggleVariantSelection(item: ProductLookupItem) {
@@ -576,12 +626,35 @@ export default function PricingPage() {
     });
   }
 
+  function handleLookupBarcodeSubmit(value?: string) {
+    const scanned = String(value ?? lookupBarcodeValue).trim();
+    setLookupBarcodeValue("");
+    if (!scanned) return;
+
+    const match = findProductByBarcodeOrCode(lookupItems, scanned);
+    if (!match) {
+      notify(`Product with barcode ${scanned} not found.`, { severity: "warning" });
+      return;
+    }
+
+    const key = String(match.variant_id);
+    setSelectedVariantMap((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+    setScannedVariantOrder((prev) => [key, ...prev.filter((id) => id !== key)]);
+
+    const isInFiltered = lookupFilteredItems.some((item) => item.variant_id === match.variant_id);
+    if (!isInFiltered) {
+      resetLookupFilters();
+    }
+    setLookupPage(1);
+  }
+
   function openCreateModal() {
     setCreateModalOpen(true);
     setEffectiveDate(todayYyyyMmDd());
-    setExpiresAt("");
     setEntryRows([]);
     setSelectedVariantMap({});
+    setScannedVariantOrder([]);
+    setLookupBarcodeValue("");
     resetLookupFilters();
     setMarginType("percentage");
     setEntrySearch("");
@@ -701,7 +774,7 @@ export default function PricingPage() {
             tax_id: row.tax_id || null,
             tax_percent: asText(row.tax_percent) || "0",
             effective_date: effectiveDate,
-            expires_at: expiresAt || null,
+            expires_at: null,
           })),
         }),
       });
@@ -737,7 +810,6 @@ export default function PricingPage() {
     setEditTaxId(row.tax_id != null ? String(row.tax_id) : "");
     setEditTaxPercent(asText(row.tax_percent || "0"));
     setEditEffectiveDate(asDate(row.active_from) || todayYyyyMmDd());
-    setEditExpiresAt(asDate(row.expires_at) || "");
     setEditModalOpen(true);
 
     if (useLastPurchasePrice) {
@@ -778,7 +850,7 @@ export default function PricingPage() {
           tax_id: editTaxId || null,
           tax_percent: asText(editTaxPercent) || "0",
           effective_date: editEffectiveDate,
-          expires_at: editExpiresAt || null,
+          expires_at: null,
         }),
       });
       const payload = await response.json();
@@ -805,33 +877,19 @@ export default function PricingPage() {
           <h1 className="text-2xl font-semibold text-gray-900">Product Pricing</h1>
           <p className="text-sm text-gray-500">Multi-product pricing in one form.</p>
         </div>
-        <div className="flex flex-col items-end gap-2">
-          <div className="flex items-center gap-2">
-            <button
-              onClick={openCreateModal}
-              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white"
-            >
-              + Add Pricing Form
-            </button>
-            <button
-              onClick={() => setBulkModalOpen(true)}
-              className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-800"
-            >
-              Bulk Import Excel
-            </button>
-          </div>
-          <div className="flex items-center gap-2">
-            <input
-              id="use-last-purchase-price"
-              type="checkbox"
-              checked={useLastPurchasePrice}
-              onChange={(e) => setUseLastPurchasePrice(e.target.checked)}
-              className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
-            />
-            <label htmlFor="use-last-purchase-price" className="text-sm text-gray-600 select-none cursor-pointer">
-              Use Last Purchase Price
-            </label>
-          </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={openCreateModal}
+            className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white"
+          >
+            + Add Pricing Form
+          </button>
+          <button
+            onClick={() => setBulkModalOpen(true)}
+            className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-800"
+          >
+            Bulk Import Excel
+          </button>
         </div>
       </div>
 
@@ -1038,7 +1096,7 @@ export default function PricingPage() {
               </button>
             </div>
 
-            <div className="mt-4 grid gap-3 md:grid-cols-3">
+            <div className="mt-4 grid gap-3 md:grid-cols-2">
               <div>
                 <label className="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-500">
                   Effective Date
@@ -1048,18 +1106,6 @@ export default function PricingPage() {
                   min={new Date().toISOString().split("T")[0]}
                   value={editEffectiveDate}
                   onChange={(e) => setEditEffectiveDate(e.target.value)}
-                  className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-500">
-                  Expires At (optional)
-                </label>
-                <input
-                  type="date"
-                  min={new Date().toISOString().split("T")[0]}
-                  value={editExpiresAt}
-                  onChange={(e) => setEditExpiresAt(e.target.value)}
                   className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
                 />
               </div>
@@ -1076,6 +1122,22 @@ export default function PricingPage() {
                   <option value="amount">Amount</option>
                 </select>
               </div>
+            </div>
+
+            <div className="mt-4 flex items-center gap-2">
+              <input
+                id="edit-use-last-purchase-price"
+                type="checkbox"
+                checked={useLastPurchasePrice}
+                onChange={(e) => handleUseLastPurchasePriceToggle(e.target.checked)}
+                className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+              />
+              <label
+                htmlFor="edit-use-last-purchase-price"
+                className="text-sm text-gray-700 select-none cursor-pointer"
+              >
+                Prefill Base Cost with Last Purchase Price
+              </label>
             </div>
 
             <div className="mt-4 grid gap-3 md:grid-cols-2">
@@ -1158,8 +1220,8 @@ export default function PricingPage() {
       ) : null}
 
       {bulkModalOpen ? (
-        <div className="fixed inset-0 z-[100000] flex items-center justify-center bg-black/50 p-4">
-          <div className="relative w-full max-w-xl rounded-xl bg-white p-5 shadow-lg">
+        <div className="fixed inset-0 z-[100000] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+          <div className="relative w-full max-w-md rounded-xl bg-white p-5 shadow-lg">
             <button
               onClick={() => setBulkModalOpen(false)}
               className="absolute right-3 top-3 text-lg text-gray-500 hover:text-gray-700"
@@ -1167,46 +1229,69 @@ export default function PricingPage() {
             >
               x
             </button>
-            <h2 className="text-sm font-semibold text-gray-900">Bulk Import via Excel</h2>
+            <div className="space-y-4">
+              <h2 className="text-sm font-semibold text-gray-900">Bulk Import via Excel</h2>
 
-            <div className="mt-3 space-y-2">
-              <label className="text-xs font-medium uppercase tracking-wide text-gray-500">
-                Product Filter
-              </label>
-              <select
-                value={pricingFilter}
-                onChange={(e) => setPricingFilter(e.target.value as "priced" | "unpriced" | "both")}
-                className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
-              >
-                <option value="priced">Priced</option>
-                <option value="unpriced">Unpriced</option>
-                <option value="both">Both</option>
-              </select>
-            </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium uppercase tracking-wide text-gray-500">
+                  Product Filter
+                </label>
+                <select
+                  value={pricingFilter}
+                  onChange={(e) => setPricingFilter(e.target.value as "priced" | "unpriced" | "both")}
+                  className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
+                >
+                  <option value="priced">Priced</option>
+                  <option value="unpriced">Unpriced</option>
+                  <option value="both">Both</option>
+                </select>
+              </div>
 
-            <div className="mt-4 flex flex-wrap items-center gap-2">
-              <button
-                onClick={handleTemplateDownload}
-                disabled={downloading}
-                className="inline-flex text-xs text-gray-600 underline hover:text-gray-800 disabled:opacity-60"
-              >
-                {downloading ? "Preparing..." : "Download Excel Template"}
-              </button>
+              <div className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2.5 flex items-center justify-between gap-3">
+                <label
+                  htmlFor="bulk-use-last-purchase-price"
+                  className="text-sm font-medium text-gray-700 select-none cursor-pointer"
+                >
+                  Prefill Base Cost with Last Purchase Price
+                </label>
+                <input
+                  id="bulk-use-last-purchase-price"
+                  type="checkbox"
+                  checked={useLastPurchasePrice}
+                  onChange={(e) => handleUseLastPurchasePriceToggle(e.target.checked)}
+                  className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                />
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  onClick={handleTemplateDownload}
+                  disabled={downloading}
+                  className="inline-flex text-xs text-gray-600 underline hover:text-gray-800 disabled:opacity-60"
+                >
+                  {downloading ? "Preparing..." : "Download Excel Template"}
+                </button>
+              </div>
 
               <input
                 ref={fileInputRef}
                 type="file"
                 accept=".xlsx"
                 onChange={(event) => setSelectedFile(event.target.files?.[0] || null)}
-                className="block w-64 rounded-lg border border-gray-300 px-3 py-2 text-sm"
+                className="block w-full text-sm"
               />
+              <div className="text-xs text-gray-600">
+                Selected file: {selectedFile?.name || "No file selected"}
+              </div>
 
               <button
+                type="button"
                 onClick={handleUploadPricing}
-                disabled={uploading || previewing}
-                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+                disabled={!selectedFile || uploading || previewing}
+                className="w-full rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {previewing ? "Preparing Preview..." : "Upload"}
+                {previewing ? "Preparing Preview..." : uploading ? "Uploading..." : "Upload"}
               </button>
             </div>
           </div>
@@ -1301,8 +1386,10 @@ export default function PricingPage() {
               </div>
               <button
                 onClick={() => {
+                  setLookupBarcodeValue("");
                   setSelectProductsModalOpen(true);
                   resetLookupFilters();
+                  setLookupPage(1);
                 }}
                 className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white"
               >
@@ -1311,7 +1398,7 @@ export default function PricingPage() {
             </div>
 
             <div className="px-6 py-4 border-b">
-              <div className="grid gap-3 md:grid-cols-3">
+              <div className="grid gap-3 md:grid-cols-3 items-end">
                 <div>
                   <label className="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-500">
                     Effective Date
@@ -1321,18 +1408,6 @@ export default function PricingPage() {
                     min={new Date().toISOString().split("T")[0]}
                     value={effectiveDate}
                     onChange={(e) => setEffectiveDate(e.target.value)}
-                    className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-500">
-                    Expires At (optional)
-                  </label>
-                  <input
-                    type="date"
-                    min={new Date().toISOString().split("T")[0]}
-                    value={expiresAt}
-                    onChange={(e) => setExpiresAt(e.target.value)}
                     className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
                   />
                 </div>
@@ -1352,6 +1427,24 @@ export default function PricingPage() {
                     <option value="percentage">Percentage</option>
                     <option value="amount">Amount</option>
                   </select>
+                </div>
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2">
+                  <label
+                    htmlFor="create-use-last-purchase-price"
+                    className="text-sm font-medium text-gray-700 select-none cursor-pointer"
+                  >
+                    Prefill Base Cost with Last Purchase Price
+                    {fetchingLastPurchasePrices ? (
+                      <span className="ml-2 text-xs text-blue-600">Fetching...</span>
+                    ) : null}
+                  </label>
+                  <input
+                    id="create-use-last-purchase-price"
+                    type="checkbox"
+                    checked={useLastPurchasePrice}
+                    onChange={(e) => handleUseLastPurchasePriceToggle(e.target.checked)}
+                    className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                  />
                 </div>
               </div>
             </div>
@@ -1388,41 +1481,53 @@ export default function PricingPage() {
             <div className="flex-1 overflow-hidden">
               <div className="h-full overflow-auto">
                 {bulkPricingVisible && (
-                  <div className="sticky top-0 z-20 bg-white border-b px-4 py-3 flex flex-col lg:flex-row lg:items-center gap-3 shadow-sm">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        type="number"
-                        value={bulkBaseCost}
-                        onChange={(e) => setBulkBaseCost(e.target.value)}
-                        placeholder="Base Cost"
-                        className="border p-2 rounded w-28"
-                      />
-                      <input
-                        type="number"
-                        value={bulkOperationalCost}
-                        onChange={(e) => setBulkOperationalCost(e.target.value)}
-                        placeholder="Operational Cost"
-                        className="border p-2 rounded w-36"
-                      />
-                      <input
-                        type="number"
-                        value={bulkMarginValue}
-                        onChange={(e) => setBulkMarginValue(e.target.value)}
-                        placeholder="Margin Value"
-                        className="border p-2 rounded w-28"
-                      />
-                      <select
-                        value={bulkTaxId}
-                        onChange={(e) => setBulkTaxId(e.target.value)}
-                        className="border p-2 rounded w-32"
-                      >
-                        <option value="">No Tax</option>
-                        {taxOptions.map((tax) => (
-                          <option key={tax.id} value={String(tax.id)}>
-                            {tax.tax_name} ({tax.total_percentage}%)
-                          </option>
-                        ))}
-                      </select>
+                  <div
+                    ref={bulkPricingBarRef}
+                    className="sticky top-0 z-20 bg-white border-b px-4 py-3 flex flex-col lg:flex-row lg:items-end gap-3 shadow-sm"
+                  >
+                    <div className="flex flex-wrap items-end gap-2">
+                      <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+                        Base Cost
+                        <input
+                          type="number"
+                          value={bulkBaseCost}
+                          onChange={(e) => setBulkBaseCost(e.target.value)}
+                          className="border p-2 rounded w-28 text-sm font-normal text-gray-800"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+                        Operational Cost
+                        <input
+                          type="number"
+                          value={bulkOperationalCost}
+                          onChange={(e) => setBulkOperationalCost(e.target.value)}
+                          className="border p-2 rounded w-36 text-sm font-normal text-gray-800"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1 text-xs font-medium text-gray-600" title="Applied in each row's own margin type (% or ₹)">
+                        Margin (% or ₹ per row)
+                        <input
+                          type="number"
+                          value={bulkMarginValue}
+                          onChange={(e) => setBulkMarginValue(e.target.value)}
+                          className="border p-2 rounded w-36 text-sm font-normal text-gray-800"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+                        Tax
+                        <select
+                          value={bulkTaxId}
+                          onChange={(e) => setBulkTaxId(e.target.value)}
+                          className="border p-2 rounded w-40 text-sm font-normal text-gray-800"
+                        >
+                          <option value="">No change</option>
+                          {taxOptions.map((tax) => (
+                            <option key={tax.id} value={String(tax.id)}>
+                              {tax.tax_name} ({tax.total_percentage}%)
+                            </option>
+                          ))}
+                        </select>
+                      </label>
                     </div>
                     <div className="flex items-center gap-2">
                       <button
@@ -1444,8 +1549,8 @@ export default function PricingPage() {
                 )}
                 <table className="min-w-full text-left text-sm">
                   <thead
-                    className={`bg-gray-50 text-gray-600 sticky ${bulkPricingVisible ? "top-[56px]" : "top-0"
-                      } z-10`}
+                    className="bg-gray-50 text-gray-600 sticky z-10"
+                    style={{ top: bulkPricingVisible ? bulkPricingBarHeight : 0 }}
                   >
                     <tr>
                       <th className="px-3 py-2 text-center w-10">
@@ -1619,6 +1724,7 @@ export default function PricingPage() {
           onAddSelected={applySelectedProducts}
           errorMessage={statusMessage}
           items={lookupPaginatedItems}
+          allItems={lookupItems}
           loading={lookupLoading}
           filters={lookupFilters}
           onFiltersChange={(next) => {
@@ -1626,7 +1732,7 @@ export default function PricingPage() {
             setLookupPage(1);
           }}
           categoryOptions={lookupCategoryOptions}
-          page={lookupPage}
+          page={lookupCurrentPage}
           totalPages={lookupTotalPages}
           itemsPerPage={lookupItemsPerPage}
           totalCount={lookupTotalCount}
@@ -1634,6 +1740,10 @@ export default function PricingPage() {
           isSelected={(item) => Boolean(selectedVariantMap[String(item.variant_id)])}
           onToggle={toggleVariantSelection}
           onToggleAll={(checked, pageItems) => toggleSelectAll(checked, pageItems)}
+          selectedCount={Object.values(selectedVariantMap).filter(Boolean).length}
+          barcodeValue={lookupBarcodeValue}
+          onBarcodeChange={setLookupBarcodeValue}
+          onBarcodeSubmit={handleLookupBarcodeSubmit}
         />
       ) : null}
     </div>

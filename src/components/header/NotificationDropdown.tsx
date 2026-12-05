@@ -1,383 +1,520 @@
 "use client";
-import Image from "next/image";
+
 import Link from "next/link";
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
+import { usePathname, useRouter } from "next/navigation";
+import { useUser } from "@/context/CurrentUserContext";
+import { io, Socket } from "socket.io-client";
 import { Dropdown } from "../ui/dropdown/Dropdown";
-import { DropdownItem } from "../ui/dropdown/DropdownItem";
+import {
+  BellIcon,
+  CheckIcon,
+  ShoppingBagIcon,
+  ArrowUturnLeftIcon,
+  ExclamationTriangleIcon,
+  EnvelopeOpenIcon,
+  ChevronRightIcon,
+} from "@heroicons/react/24/outline";
+
+export interface NotificationDropdownItem {
+  id: string;
+  type: string;
+  title: string;
+  message: string;
+  metadata: {
+    order_id?: number;
+    order_no?: string;
+    customer_name?: string;
+    total_amount?: number;
+    return_id?: number;
+    item_count?: number;
+    reason?: string;
+    refund_amount?: number;
+    sku?: string;
+    current_qty?: number;
+    threshold?: number;
+    target_route?: string;
+    list_route?: string;
+  };
+  created_at: string;
+  is_read: boolean;
+  read_at?: string | null;
+}
 
 export default function NotificationDropdown() {
+  const { user } = useUser();
+  const router = useRouter();
+  const pathname = usePathname();
+  const company = pathname.split("/")[1] || "";
+
   const [isOpen, setIsOpen] = useState(false);
-  const [notifying, setNotifying] = useState(true);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notifications, setNotifications] = useState<NotificationDropdownItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [markingAll, setMarkingAll] = useState(false);
 
-  function toggleDropdown() {
-    setIsOpen(!isOpen);
-  }
-
-  function closeDropdown() {
-    setIsOpen(false);
-  }
-
-  const handleClick = () => {
-    toggleDropdown();
-    setNotifying(false);
+  // Fetch unread count
+  const fetchUnreadCount = async () => {
+    try {
+      const res = await fetch("/api/notifications/unread-count", {
+        headers: { "x-tenant": company },
+      });
+      const result = await res.json();
+      if (result.success) {
+        setUnreadCount(Number(result.unreadCount || 0));
+      }
+    } catch (error) {
+      console.error("Failed to fetch unread count:", error);
+    }
   };
+
+  // Fetch recent notifications for dropdown
+  const fetchRecentNotifications = async () => {
+    try {
+      setLoading(true);
+      const res = await fetch("/api/notifications?limit=8", {
+        headers: { "x-tenant": company },
+      });
+      const result = await res.json();
+      if (result.success && Array.isArray(result.data)) {
+        setNotifications(result.data);
+      }
+    } catch (error) {
+      console.error("Failed to fetch recent notifications:", error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!user?.id && !user?.user_id) return;
+    const userId = user?.id || user?.user_id;
+
+    fetchUnreadCount();
+
+    // Connect to Socket.IO server
+    let socket: Socket | null = null;
+    try {
+      socket = io({
+        reconnection: true,
+        reconnectionDelay: 2000,
+        withCredentials: true,
+      });
+
+      socket.on("connect", () => {
+        socket?.emit("join_user_room", userId);
+        socket?.emit("join_company", company);
+        socket?.emit("join_company_room", company);
+      });
+
+      // Low-stock or generic staff notification event
+      socket.on("notification:new", (newNotif: any) => {
+        setUnreadCount((prev) => prev + 1);
+        if (newNotif) {
+          setNotifications((prev) => [
+            {
+              id: newNotif.id || `notif-${Date.now()}`,
+              type: newNotif.type || "general",
+              title: newNotif.title || "Notification",
+              message: newNotif.message || "",
+              metadata: typeof newNotif.metadata === "string" ? JSON.parse(newNotif.metadata) : newNotif.metadata || {},
+              created_at: newNotif.created_at || new Date().toISOString(),
+              is_read: false,
+            },
+            ...prev.slice(0, 7),
+          ]);
+        }
+      });
+
+      // Real-time confirmed order alert
+      socket.on("order:confirmed", (orderData: any) => {
+        if (!orderData) return;
+        if (orderData.company && orderData.company.toLowerCase() !== company.toLowerCase()) {
+          return;
+        }
+        setUnreadCount((prev) => prev + 1);
+        fetchUnreadCount();
+        fetchRecentNotifications();
+      });
+
+      // Real-time return requested alert
+      socket.on("order:return_requested", (returnData: any) => {
+        if (!returnData) return;
+        if (returnData.company && returnData.company.toLowerCase() !== company.toLowerCase()) {
+          return;
+        }
+        setUnreadCount((prev) => prev + 1);
+        fetchUnreadCount();
+        fetchRecentNotifications();
+      });
+    } catch (err) {
+      console.warn("Socket.IO error in NotificationDropdown:", err);
+    }
+
+    // Listen to local window events
+    const handleLocalOrderUpdate = () => {
+      fetchUnreadCount();
+      fetchRecentNotifications();
+    };
+
+    const handleLocalNotificationRead = (e: any) => {
+      setUnreadCount((prev) => Math.max(0, prev - 1));
+      const readDetail = e?.detail;
+      if (readDetail?.notificationId || readDetail?.orderId) {
+        setNotifications((prev) =>
+          prev.map((n) => {
+            const matchesId = readDetail.notificationId && n.id === readDetail.notificationId;
+            const matchesOrder = readDetail.orderId && Number(n.metadata?.order_id) === Number(readDetail.orderId);
+            if (matchesId || matchesOrder) {
+              return { ...n, is_read: true, read_at: new Date().toISOString() };
+            }
+            return n;
+          })
+        );
+      }
+    };
+
+    window.addEventListener("order:confirmed", handleLocalOrderUpdate);
+    window.addEventListener("order:return_requested", handleLocalOrderUpdate);
+    window.addEventListener("notification:read", handleLocalNotificationRead);
+
+    return () => {
+      if (socket) socket.disconnect();
+      window.removeEventListener("order:confirmed", handleLocalOrderUpdate);
+      window.removeEventListener("order:return_requested", handleLocalOrderUpdate);
+      window.removeEventListener("notification:read", handleLocalNotificationRead);
+    };
+  }, [user, company]);
+
+  const toggleDropdown = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const nextOpen = !isOpen;
+    setIsOpen(nextOpen);
+    if (nextOpen) {
+      fetchRecentNotifications();
+      fetchUnreadCount();
+    }
+  };
+
+  const closeDropdown = () => {
+    setIsOpen(false);
+  };
+
+  // Mark single notification as read in database and UI
+  const markAsRead = async (notificationId: string) => {
+    try {
+      await fetch(`/api/notifications/${notificationId}/read`, {
+        method: "PATCH",
+        headers: { "x-tenant": company },
+      });
+
+      setUnreadCount((prev) => Math.max(0, prev - 1));
+      setNotifications((prev) =>
+        prev.map((n) => (n.id === notificationId ? { ...n, is_read: true, read_at: new Date().toISOString() } : n))
+      );
+
+      window.dispatchEvent(
+        new CustomEvent("notification:read", {
+          detail: { notificationId },
+        })
+      );
+    } catch (err) {
+      console.error("Failed to mark notification as read:", err);
+    }
+  };
+
+  // Mark all notifications as read
+  const handleMarkAllAsRead = async () => {
+    try {
+      setMarkingAll(true);
+      const res = await fetch("/api/notifications", {
+        method: "PATCH",
+        headers: { "x-tenant": company },
+      });
+      const result = await res.json();
+      if (result.success) {
+        setUnreadCount(0);
+        setNotifications((prev) =>
+          prev.map((n) => ({ ...n, is_read: true, read_at: new Date().toISOString() }))
+        );
+      }
+    } catch (err) {
+      console.error("Failed to mark all as read:", err);
+    } finally {
+      setMarkingAll(false);
+    }
+  };
+
+  // Click on the specific order number button
+  const handleOrderNoClick = async (n: NotificationDropdownItem) => {
+    if (!n.is_read) {
+      await markAsRead(n.id);
+    }
+    closeDropdown();
+    const targetOrderId = n.metadata?.order_id;
+    if (targetOrderId) {
+      router.push(`/${company}/workspace/ecom-orders/${targetOrderId}`);
+    } else {
+      router.push(`/${company}/workspace/ecom-orders`);
+    }
+  };
+
+  // Click anywhere else on notification item
+  const handleItemClick = async (n: NotificationDropdownItem) => {
+    if (!n.is_read) {
+      await markAsRead(n.id);
+    }
+    closeDropdown();
+
+    if (n.type === "order_return_requested" || n.metadata?.return_id) {
+      // Return notification navigates directly to that order's detail page
+      const targetOrderId = n.metadata?.order_id;
+      if (targetOrderId) {
+        router.push(`/${company}/workspace/ecom-orders/${targetOrderId}`);
+      } else {
+        router.push(`/${company}/workspace/ecom-orders`);
+      }
+    } else if (n.type === "order_confirmed" || n.metadata?.order_id || n.metadata?.order_no) {
+      // Confirmed order item body navigates to main orders list
+      router.push(`/${company}/workspace/ecom-orders`);
+    } else if (n.type === "low_stock") {
+      router.push(`/${company}/workspace/inventory`);
+    } else {
+      router.push(`/${company}/workspace/notifications`);
+    }
+  };
+
+  const formatRelativeTime = (dateStr: string) => {
+    try {
+      const diffMs = Date.now() - new Date(dateStr).getTime();
+      const diffSec = Math.floor(diffMs / 1000);
+      const diffMin = Math.floor(diffSec / 60);
+      const diffHrs = Math.floor(diffMin / 60);
+      const diffDays = Math.floor(diffHrs / 24);
+
+      if (diffSec < 60) return "Just now";
+      if (diffMin < 60) return `${diffMin}m ago`;
+      if (diffHrs < 24) return `${diffHrs}h ago`;
+      if (diffDays === 1) return "Yesterday";
+      return `${diffDays}d ago`;
+    } catch {
+      return "";
+    }
+  };
+
   return (
     <div className="relative">
+      {/* Bell Button */}
       <button
-        className="relative dropdown-toggle flex items-center justify-center text-gray-500 transition-colors bg-white border border-gray-200 rounded-full hover:text-gray-700 h-11 w-11 hover:bg-gray-100 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white"
-        onClick={handleClick}
+        type="button"
+        onClick={toggleDropdown}
+        className="dropdown-toggle relative flex items-center justify-center text-gray-500 transition-colors bg-white border border-gray-200 rounded-full hover:text-gray-700 h-11 w-11 hover:bg-gray-100 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white cursor-pointer"
+        title="View Notifications"
+        aria-expanded={isOpen}
       >
-        <span
-          className={`absolute right-0 top-0.5 z-10 h-2 w-2 rounded-full bg-orange-400 ${
-            !notifying ? "hidden" : "flex"
-          }`}
-        >
-          <span className="absolute inline-flex w-full h-full bg-orange-400 rounded-full opacity-75 animate-ping"></span>
-        </span>
-        <svg
-          className="fill-current"
-          width="20"
-          height="20"
-          viewBox="0 0 20 20"
-          xmlns="http://www.w3.org/2000/svg"
-        >
-          <path
-            fillRule="evenodd"
-            clipRule="evenodd"
-            d="M10.75 2.29248C10.75 1.87827 10.4143 1.54248 10 1.54248C9.58583 1.54248 9.25004 1.87827 9.25004 2.29248V2.83613C6.08266 3.20733 3.62504 5.9004 3.62504 9.16748V14.4591H3.33337C2.91916 14.4591 2.58337 14.7949 2.58337 15.2091C2.58337 15.6234 2.91916 15.9591 3.33337 15.9591H4.37504H15.625H16.6667C17.0809 15.9591 17.4167 15.6234 17.4167 15.2091C17.4167 14.7949 17.0809 14.4591 16.6667 14.4591H16.375V9.16748C16.375 5.9004 13.9174 3.20733 10.75 2.83613V2.29248ZM14.875 14.4591V9.16748C14.875 6.47509 12.6924 4.29248 10 4.29248C7.30765 4.29248 5.12504 6.47509 5.12504 9.16748V14.4591H14.875ZM8.00004 17.7085C8.00004 18.1228 8.33583 18.4585 8.75004 18.4585H11.25C11.6643 18.4585 12 18.1228 12 17.7085C12 17.2943 11.6643 16.9585 11.25 16.9585H8.75004C8.33583 16.9585 8.00004 17.2943 8.00004 17.7085Z"
-            fill="currentColor"
-          />
-        </svg>
+        {unreadCount > 0 && (
+          <span className="absolute right-0 top-0.5 z-10 flex h-5 w-5 -translate-y-1 translate-x-1 items-center justify-center rounded-full bg-red-500 text-[10px] font-bold text-white ring-2 ring-white dark:ring-gray-900 animate-pulse">
+            {unreadCount > 99 ? "99+" : unreadCount}
+          </span>
+        )}
+        <BellIcon className="w-5 h-5" />
       </button>
+
+      {/* Notification Dropdown Panel */}
       <Dropdown
         isOpen={isOpen}
         onClose={closeDropdown}
-        className="absolute -right-[240px] mt-[17px] flex h-[480px] w-[350px] flex-col rounded-2xl border border-gray-200 bg-white p-3 shadow-theme-lg dark:border-gray-800 dark:bg-gray-dark sm:w-[361px] lg:right-0"
+        className="w-88 sm:w-96 right-0 overflow-hidden shadow-2xl border border-gray-200 dark:border-gray-800"
       >
-        <div className="flex items-center justify-between pb-3 mb-3 border-b border-gray-100 dark:border-gray-700">
-          <h5 className="text-lg font-semibold text-gray-800 dark:text-gray-200">
-            Notification
-          </h5>
-          <button
-            onClick={toggleDropdown}
-            className="text-gray-500 transition dropdown-toggle dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200"
-          >
-            <svg
-              className="fill-current"
-              width="24"
-              height="24"
-              viewBox="0 0 24 24"
-              xmlns="http://www.w3.org/2000/svg"
+        {/* Dropdown Header */}
+        <div className="flex items-center justify-between px-4 py-3 border-b border-gray-100 dark:border-gray-800/80 bg-gray-50/70 dark:bg-gray-900/60">
+          <div className="flex items-center gap-2">
+            <h3 className="text-sm font-bold text-gray-900 dark:text-white">Notifications</h3>
+            {unreadCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300">
+                {unreadCount} new
+              </span>
+            )}
+          </div>
+
+          {unreadCount > 0 && (
+            <button
+              type="button"
+              onClick={handleMarkAllAsRead}
+              disabled={markingAll}
+              className="text-2xs font-semibold text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 transition-colors cursor-pointer disabled:opacity-50"
             >
-              <path
-                fillRule="evenodd"
-                clipRule="evenodd"
-                d="M6.21967 7.28131C5.92678 6.98841 5.92678 6.51354 6.21967 6.22065C6.51256 5.92775 6.98744 5.92775 7.28033 6.22065L11.999 10.9393L16.7176 6.22078C17.0105 5.92789 17.4854 5.92788 17.7782 6.22078C18.0711 6.51367 18.0711 6.98855 17.7782 7.28144L13.0597 12L17.7782 16.7186C18.0711 17.0115 18.0711 17.4863 17.7782 17.7792C17.4854 18.0721 17.0105 18.0721 16.7176 17.7792L11.999 13.0607L7.28033 17.7794C6.98744 18.0722 6.51256 18.0722 6.21967 17.7794C5.92678 17.4865 5.92678 17.0116 6.21967 16.7187L10.9384 12L6.21967 7.28131Z"
-                fill="currentColor"
-              />
-            </svg>
-          </button>
+              {markingAll ? "Marking..." : "Mark all read"}
+            </button>
+          )}
         </div>
-        <ul className="flex flex-col h-auto overflow-y-auto custom-scrollbar">
-          {/* Example notification items */}
-          <li>
-            <DropdownItem
-              onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
-            >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
-                <Image
-                  width={40}
-                  height={40}
-                  src="/images/user/user-02.jpg"
-                  alt="User"
-                  className="w-full overflow-hidden rounded-full"
-                />
-                <span className="absolute bottom-0 right-0 z-10 h-2.5 w-full max-w-2.5 rounded-full border-[1.5px] border-white bg-success-500 dark:border-gray-900"></span>
-              </span>
 
-              <span className="block">
-                <span className="mb-1.5 space-x-1 block text-theme-sm text-gray-500 dark:text-gray-400">
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Terry Franci
-                  </span>
-                  <span>requests permission to change</span>
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Project - Nganter App
-                  </span>
-                </span>
+        {/* Dropdown List */}
+        <div className="divide-y divide-gray-100 dark:divide-gray-800/60 max-h-[380px] overflow-y-auto">
+          {loading && notifications.length === 0 ? (
+            <div className="py-10 text-center text-xs text-gray-400">Loading notifications...</div>
+          ) : notifications.length === 0 ? (
+            <div className="py-12 text-center text-gray-400 space-y-2">
+              <EnvelopeOpenIcon className="w-8 h-8 mx-auto text-gray-300 dark:text-gray-600" />
+              <p className="text-xs font-semibold">No notifications yet</p>
+            </div>
+          ) : (
+            notifications.map((n) => {
+              const isReturn = n.type === "order_return_requested" || Boolean(n.metadata?.return_id);
+              const isOrder = !isReturn && (n.type === "order_confirmed" || Boolean(n.metadata?.order_id || n.metadata?.order_no));
+              const orderId = n.metadata?.order_id;
+              const orderNo = n.metadata?.order_no || (orderId ? `ORD-${orderId}` : "");
+              const amount = Number(n.metadata?.total_amount || 0);
+              const refundAmount = Number(n.metadata?.refund_amount || 0);
+              const customer = n.metadata?.customer_name;
+              const reason = n.metadata?.reason;
+              const itemCount = n.metadata?.item_count || 1;
 
-                <span className="flex items-center gap-2 text-gray-500 text-theme-xs dark:text-gray-400">
-                  <span>Project</span>
-                  <span className="w-1 h-1 bg-gray-400 rounded-full"></span>
-                  <span>5 min ago</span>
-                </span>
-              </span>
-            </DropdownItem>
-          </li>
+              return (
+                <div
+                  key={n.id}
+                  onClick={() => handleItemClick(n)}
+                  className={`p-3.5 flex items-start gap-3 transition-colors cursor-pointer group ${
+                    !n.is_read
+                      ? isReturn
+                        ? "bg-rose-50/40 dark:bg-rose-950/20 hover:bg-rose-50/80 dark:hover:bg-rose-950/40"
+                        : "bg-blue-50/40 dark:bg-blue-950/20 hover:bg-blue-50/80 dark:hover:bg-blue-950/40"
+                      : "hover:bg-gray-50/80 dark:hover:bg-gray-900/40 opacity-85 hover:opacity-100"
+                  }`}
+                >
+                  {/* Icon Badge */}
+                  <div className="shrink-0 mt-0.5">
+                    {isReturn ? (
+                      <div className="w-8 h-8 rounded-xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+                        <ArrowUturnLeftIcon className="w-4 h-4" />
+                      </div>
+                    ) : isOrder ? (
+                      <div className="w-8 h-8 rounded-xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                        <ShoppingBagIcon className="w-4 h-4" />
+                      </div>
+                    ) : (
+                      <div className="w-8 h-8 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+                        <ExclamationTriangleIcon className="w-4 h-4" />
+                      </div>
+                    )}
+                  </div>
 
-          <li>
-            <DropdownItem
-              onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
-            >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
-                <Image
-                  width={40}
-                  height={40}
-                  src="/images/user/user-03.jpg"
-                  alt="User"
-                  className="w-full overflow-hidden rounded-full"
-                />
-                <span className="absolute bottom-0 right-0 z-10 h-2.5 w-full max-w-2.5 rounded-full border-[1.5px] border-white bg-success-500 dark:border-gray-900"></span>
-              </span>
+                  {/* Body Text */}
+                  <div className="flex-1 min-w-0 space-y-1">
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className={`text-xs font-bold truncate ${isReturn ? "text-rose-700 dark:text-rose-300" : "text-gray-900 dark:text-gray-100"}`}>
+                          {isReturn ? "Return Requested" : isOrder ? "Order Confirmed" : n.title}
+                        </span>
+                        {!n.is_read && (
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full shrink-0 ${isReturn ? "bg-rose-600" : "bg-blue-600"}`}
+                            title="Unread"
+                          />
+                        )}
+                      </div>
+                      <span className="text-[10px] text-gray-400 shrink-0 font-mono">
+                        {formatRelativeTime(n.created_at)}
+                      </span>
+                    </div>
 
-              <span className="block">
-                <span className="mb-1.5 block space-x-1  text-theme-sm text-gray-500 dark:text-gray-400">
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Alena Franci
-                  </span>
-                  <span> requests permission to change</span>
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Project - Nganter App
-                  </span>
-                </span>
+                    {isReturn ? (
+                      <div className="text-xs text-gray-600 dark:text-gray-300">
+                        <span>Return requested for </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOrderNoClick(n);
+                          }}
+                          className="font-mono font-bold text-rose-600 dark:text-rose-400 underline underline-offset-2 hover:text-rose-800 dark:hover:text-rose-300 transition-colors cursor-pointer"
+                          title="Open specific order details"
+                        >
+                          {orderNo}
+                        </button>
+                        <span> ({itemCount} item{itemCount > 1 ? "s" : ""}: {reason || "Reason specified"})</span>
 
-                <span className="flex items-center gap-2 text-gray-500 text-theme-xs dark:text-gray-400">
-                  <span>Project</span>
-                  <span className="w-1 h-1 bg-gray-400 rounded-full"></span>
-                  <span>8 min ago</span>
-                </span>
-              </span>
-            </DropdownItem>
-          </li>
+                        <div className="flex items-center justify-between text-2xs text-gray-500 dark:text-gray-400 mt-1 pt-1 border-t border-gray-100 dark:border-gray-800">
+                          <span className="truncate max-w-[150px]">
+                            {customer ? `Cust: ${customer}` : "Online Storefront"}
+                          </span>
+                          {refundAmount > 0 && (
+                            <span className="font-bold text-rose-600 dark:text-rose-400 font-mono">
+                              Est. Rs. {refundAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ) : isOrder ? (
+                      <div className="text-xs text-gray-600 dark:text-gray-300">
+                        <span>Order </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOrderNoClick(n);
+                          }}
+                          className="font-mono font-bold text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-800 dark:hover:text-indigo-300 transition-colors cursor-pointer"
+                          title="Open specific order details"
+                        >
+                          {orderNo}
+                        </button>
+                        <span> has been placed and confirmed.</span>
 
-          <li>
-            <DropdownItem
-              onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
-              href="#"
-            >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
-                <Image
-                  width={40}
-                  height={40}
-                  src="/images/user/user-04.jpg"
-                  alt="User"
-                  className="w-full overflow-hidden rounded-full"
-                />
-                <span className="absolute bottom-0 right-0 z-10 h-2.5 w-full max-w-2.5 rounded-full border-[1.5px] border-white bg-success-500 dark:border-gray-900"></span>
-              </span>
+                        <div className="flex items-center justify-between text-2xs text-gray-500 dark:text-gray-400 mt-1 pt-1 border-t border-gray-100 dark:border-gray-800">
+                          <span className="truncate max-w-[150px]">
+                            {customer ? `Cust: ${customer}` : "Online Storefront"}
+                          </span>
+                          {amount > 0 && (
+                            <span className="font-bold text-emerald-600 dark:text-emerald-400 font-mono">
+                              Rs. {amount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-xs text-gray-600 dark:text-gray-300">
+                        <p className="line-clamp-2">{n.message}</p>
+                        {n.metadata?.sku && (
+                          <div className="text-2xs text-gray-400 font-mono mt-1">
+                            SKU: {n.metadata.sku} | Qty: {n.metadata.current_qty}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
 
-              <span className="block">
-                <span className="mb-1.5 block space-x-1 text-theme-sm text-gray-500 dark:text-gray-400">
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Jocelyn Kenter
-                  </span>
-                  <span>requests permission to change</span>
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Project - Nganter App
-                  </span>
-                </span>
+                  {/* Mark as read checkmark */}
+                  {!n.is_read && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        markAsRead(n.id);
+                      }}
+                      className="shrink-0 p-1 text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer rounded-md hover:bg-gray-100 dark:hover:bg-gray-800"
+                      title="Mark as read"
+                    >
+                      <CheckIcon className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
 
-                <span className="flex items-center gap-2 text-gray-500 text-theme-xs dark:text-gray-400">
-                  <span>Project</span>
-                  <span className="w-1 h-1 bg-gray-400 rounded-full"></span>
-                  <span>15 min ago</span>
-                </span>
-              </span>
-            </DropdownItem>
-          </li>
-
-          <li>
-            <DropdownItem
-              onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
-              href="#"
-            >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
-                <Image
-                  width={40}
-                  height={40}
-                  src="/images/user/user-05.jpg"
-                  alt="User"
-                  className="w-full overflow-hidden rounded-full"
-                />
-                <span className="absolute bottom-0 right-0 z-10 h-2.5 w-full max-w-2.5 rounded-full border-[1.5px] border-white bg-error-500 dark:border-gray-900"></span>
-              </span>
-
-              <span className="block">
-                <span className="mb-1.5 space-x-1 block text-theme-sm text-gray-500 dark:text-gray-400">
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Brandon Philips
-                  </span>
-                  <span> requests permission to change</span>
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Project - Nganter App
-                  </span>
-                </span>
-
-                <span className="flex items-center gap-2 text-gray-500 text-theme-xs dark:text-gray-400">
-                  <span>Project</span>
-                  <span className="w-1 h-1 bg-gray-400 rounded-full"></span>
-                  <span>1 hr ago</span>
-                </span>
-              </span>
-            </DropdownItem>
-          </li>
-
-          <li>
-            <DropdownItem
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
-              onItemClick={closeDropdown}
-            >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
-                <Image
-                  width={40}
-                  height={40}
-                  src="/images/user/user-02.jpg"
-                  alt="User"
-                  className="w-full overflow-hidden rounded-full"
-                />
-                <span className="absolute bottom-0 right-0 z-10 h-2.5 w-full max-w-2.5 rounded-full border-[1.5px] border-white bg-success-500 dark:border-gray-900"></span>
-              </span>
-
-              <span className="block">
-                <span className="mb-1.5 space-x-1 block text-theme-sm text-gray-500 dark:text-gray-400">
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Terry Franci
-                  </span>
-                  <span>requests permission to change</span>
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Project - Nganter App
-                  </span>
-                </span>
-
-                <span className="flex items-center gap-2 text-gray-500 text-theme-xs dark:text-gray-400">
-                  <span>Project</span>
-                  <span className="w-1 h-1 bg-gray-400 rounded-full"></span>
-                  <span>5 min ago</span>
-                </span>
-              </span>
-            </DropdownItem>
-          </li>
-
-          <li>
-            <DropdownItem
-              onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
-            >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
-                <Image
-                  width={40}
-                  height={40}
-                  src="/images/user/user-03.jpg"
-                  alt="User"
-                  className="w-full overflow-hidden rounded-full"
-                />
-                <span className="absolute bottom-0 right-0 z-10 h-2.5 w-full max-w-2.5 rounded-full border-[1.5px] border-white bg-success-500 dark:border-gray-900"></span>
-              </span>
-
-              <span className="block">
-                <span className="mb-1.5 space-x-1 block text-theme-sm text-gray-500 dark:text-gray-400">
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Alena Franci
-                  </span>
-                  <span>requests permission to change</span>
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Project - Nganter App
-                  </span>
-                </span>
-
-                <span className="flex items-center gap-2 text-gray-500 text-theme-xs dark:text-gray-400">
-                  <span>Project</span>
-                  <span className="w-1 h-1 bg-gray-400 rounded-full"></span>
-                  <span>8 min ago</span>
-                </span>
-              </span>
-            </DropdownItem>
-          </li>
-
-          <li>
-            <DropdownItem
-              onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
-            >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
-                <Image
-                  width={40}
-                  height={40}
-                  src="/images/user/user-04.jpg"
-                  alt="User"
-                  className="w-full overflow-hidden rounded-full"
-                />
-                <span className="absolute bottom-0 right-0 z-10 h-2.5 w-full max-w-2.5 rounded-full border-[1.5px] border-white bg-success-500 dark:border-gray-900"></span>
-              </span>
-
-              <span className="block">
-                <span className="mb-1.5 space-x-1 block text-theme-sm text-gray-500 dark:text-gray-400">
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Jocelyn Kenter
-                  </span>
-                  <span>requests permission to change</span>
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Project - Nganter App
-                  </span>
-                </span>
-
-                <span className="flex items-center gap-2 text-gray-500 text-theme-xs dark:text-gray-400">
-                  <span>Project</span>
-                  <span className="w-1 h-1 bg-gray-400 rounded-full"></span>
-                  <span>15 min ago</span>
-                </span>
-              </span>
-            </DropdownItem>
-          </li>
-
-          <li>
-            <DropdownItem
-              onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
-              href="#"
-            >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
-                <Image
-                  width={40}
-                  height={40}
-                  src="/images/user/user-05.jpg"
-                  alt="User"
-                  className="overflow-hidden rounded-full"
-                />
-                <span className="absolute bottom-0 right-0 z-10 h-2.5 w-full max-w-2.5 rounded-full border-[1.5px] border-white bg-error-500 dark:border-gray-900"></span>
-              </span>
-
-              <span className="block">
-                <span className="mb-1.5 space-x-1 block text-theme-sm text-gray-500 dark:text-gray-400">
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Brandon Philips
-                  </span>
-                  <span>requests permission to change</span>
-                  <span className="font-medium text-gray-800 dark:text-white/90">
-                    Project - Nganter App
-                  </span>
-                </span>
-
-                <span className="flex items-center gap-2 text-gray-500 text-theme-xs dark:text-gray-400">
-                  <span>Project</span>
-                  <span className="w-1 h-1 bg-gray-400 rounded-full"></span>
-                  <span>1 hr ago</span>
-                </span>
-              </span>
-            </DropdownItem>
-          </li>
-          {/* Add more items as needed */}
-        </ul>
-        <Link
-          href="/"
-          className="block px-4 py-2 mt-3 text-sm font-medium text-center text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-400 dark:hover:bg-gray-700"
-        >
-          View All Notifications
-        </Link>
+        {/* Dropdown Footer */}
+        <div className="p-2.5 border-t border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-900/60 text-center">
+          <Link
+            href={`/${company}/workspace/notifications`}
+            onClick={closeDropdown}
+            className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 transition-colors"
+          >
+            <span>View all in Inbox</span>
+            <ChevronRightIcon className="w-3.5 h-3.5" />
+          </Link>
+        </div>
       </Dropdown>
     </div>
   );

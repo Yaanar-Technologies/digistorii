@@ -6,12 +6,13 @@ import type { ChangeEvent, KeyboardEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { createPortal } from "react-dom";
 import dynamic from "next/dynamic";
+import { useNotify } from "@/hooks/useNotify";
 import { useReactToPrint } from "react-to-print";
 import {
     ArrowPathIcon,
     MagnifyingGlassIcon,
     PlusIcon,
-    PrinterIcon,
+    PrinterIcon, PauseIcon,
 } from "@heroicons/react/24/outline";
 import { useTenant } from "@/context/TenantContext";
 import { useUser } from "@/context/CurrentUserContext";
@@ -29,8 +30,16 @@ import {
 } from "@/components/sales/salesUtils";
 import { useResolvedWarehouseContext } from "@/components/sales/useResolvedWarehouseContext";
 import { useSalesCustomer } from "@/components/sales/useSalesCustomer";
-import { useProductLookup } from "@/hooks/useProductLookup";
+import { paginateLookupSelectedFirst, useProductLookup } from "@/hooks/useProductLookup";
 import ThermalInvoice from "@/components/ThermalInvoice";
+import PosBillSettingsModal from "@/components/sales/PosBillSettingsModal";
+import {
+    DEFAULT_REFUND_POLICY,
+    normalizeRefundPolicy,
+    RETURN_REASONS,
+    WALLET_PAYMENT_MODE_NAME,
+    type RefundPolicy,
+} from "@/lib/refundPolicy";
 import {
     applySalesRowCalculation,
     calculateSalesTotals,
@@ -94,6 +103,7 @@ type ThermalPrintHeader = {
     subtotal: number;
     tax_amount: number;
     total_amount: number;
+    return_change: number;
 };
 
 type ThermalPrintDetail = {
@@ -109,6 +119,7 @@ type ThermalPrintDetail = {
 
 export default function SalesForm() {
     const router = useRouter();
+    const notify = useNotify();
     const searchParams = useSearchParams();
     const salesId = searchParams.get("id");
     const isEdit = Boolean(salesId);
@@ -121,19 +132,25 @@ export default function SalesForm() {
     const [returnError, setReturnError] = useState("");
     const [isReturnSelectionView, setIsReturnSelectionView] = useState(false);
     const [returnedItemsList, setReturnedItemsList] = useState<any[]>([]);
+    // Returns: reason, how any excess credit is settled, store refund policy and customer wallet
+    const [returnReason, setReturnReason] = useState<string>("");
+    const [refundTo, setRefundTo] = useState<"cash" | "wallet">("cash");
+    const [refundPayoutModeId, setRefundPayoutModeId] = useState<string>("");
+    const [refundPolicy, setRefundPolicy] = useState<RefundPolicy>(DEFAULT_REFUND_POLICY);
+    const [walletInfo, setWalletInfo] = useState<{ customerId: string; balance: number } | null>(null);
+    const [billSettingsOpen, setBillSettingsOpen] = useState(false);
     const {
         items: lookupItems,
+        filteredItems: lookupFilteredItems,
         loading: lookupLoading,
         filters: lookupFilters,
         setFilters: setLookupFilters,
         page: lookupPage,
         setPage: setLookupPage,
-        totalPages: lookupTotalPages,
         itemsPerPage: lookupItemsPerPage,
-        paginatedItems: lookupPaginatedItems,
-        totalCount: lookupTotalCount,
         categoryOptions: lookupCategoryOptions,
         resetFilters: resetLookupFilters,
+        refresh: refreshProductLookup,
     } = useProductLookup({ enabled: Boolean(company), module: "sales" });
 
     const [discountMode, setDiscountMode] = useState<"percent" | "amount">("percent");
@@ -195,8 +212,23 @@ export default function SalesForm() {
         header: ThermalPrintHeader;
         details: ThermalPrintDetail[];
     } | null>(null);
+    const [appliedCoupon, setAppliedCoupon] = useState<{
+        id: number | string;
+        name: string;
+        discount_type: "percentage" | "fixed";
+        value: number;
+        coupon_code: string;
+        applies_to: "entire_order" | "specific_variants";
+        allowed_variants: number[];
+    } | null>(null);
+    const [couponValidationMessage, setCouponValidationMessage] = useState<string>("");
     const [paymentPanelOpen, setPaymentPanelOpen] = useState(false);
     const [activeLineIndex, setActiveLineIndex] = useState<number | null>(null);
+    const [billsSearch, setBillsSearch] = useState("");
+    const [searchFocused, setSearchFocused] = useState(false);
+    const [searchDropdownIndex, setSearchDropdownIndex] = useState<number>(-1);
+    const dropdownListRef = useRef<HTMLDivElement | null>(null);
+    const isSearchDropdownOpenRef = useRef(false);
 
     const { header, details, payments, couponCode, barcodeValue, barcodeMessage } = formState;
     const {
@@ -249,6 +281,42 @@ export default function SalesForm() {
         Map<string, { history: PurchaseHistoryRow[]; monthly: MonthlySpendRow[] }>
     >(new Map());
     const salesDetailCountCache = useRef<Map<number, number>>(new Map());
+
+    const searchDropdownResults = useMemo(() => {
+        if (!barcodeValue) return [];
+        const query = barcodeValue.toLowerCase().trim();
+        if (!query) return [];
+        return allProducts.filter((p) =>
+            p.product_name?.toLowerCase().includes(query) ||
+            p.product_code?.toLowerCase().includes(query) ||
+            p.barcode?.toLowerCase().includes(query)
+        );
+    }, [allProducts, barcodeValue]);
+
+    const isSearchDropdownOpen = searchFocused && searchDropdownResults.length > 0;
+
+    useEffect(() => {
+        isSearchDropdownOpenRef.current = isSearchDropdownOpen;
+    }, [isSearchDropdownOpen]);
+
+    useEffect(() => {
+        setSearchDropdownIndex(-1);
+    }, [barcodeValue]);
+
+    useEffect(() => {
+        if (!searchFocused) {
+            setSearchDropdownIndex(-1);
+        }
+    }, [searchFocused]);
+
+    useEffect(() => {
+        if (searchDropdownIndex >= 0 && dropdownListRef.current) {
+            const itemEl = dropdownListRef.current.children[searchDropdownIndex] as HTMLElement;
+            if (itemEl?.scrollIntoView) {
+                itemEl.scrollIntoView({ block: "nearest" });
+            }
+        }
+    }, [searchDropdownIndex]);
 
     const updateMasterData = useCallback(
         (patch: Partial<typeof masterData>) => {
@@ -421,6 +489,7 @@ export default function SalesForm() {
                 payment_status: "",
                 currency_code: getCurrencyCode(),
                 conversion_rate: 1,
+                return_change: balanceAmountstore,
             };
         },
         [allCustomers, getCurrencyCode]
@@ -449,14 +518,100 @@ export default function SalesForm() {
     }, [company, getSalesIndex]);
 
     const sortedBills = useMemo(() => {
-        return [...billsList].sort((a, b) => {
+        const query = billsSearch.trim().toLowerCase();
+        const filtered = query
+            ? billsList.filter((bill) => {
+                const billNo = String(bill.sales_no || "").toLowerCase();
+                const customer = String(bill.customer_name || bill.customer_id || "").toLowerCase();
+                const date = formatDateLabel(bill.sales_date || bill.created_at).toLowerCase();
+                const amount = Number(bill.total_amount || 0).toFixed(2);
+                return (
+                    billNo.includes(query) ||
+                    customer.includes(query) ||
+                    date.includes(query) ||
+                    amount.includes(query)
+                );
+            })
+            : billsList;
+
+        return [...filtered].sort((a, b) => {
             const ad = new Date(a.created_at || a.sales_date || 0).getTime();
             const bd = new Date(b.created_at || b.sales_date || 0).getTime();
             return bd - ad;
         });
-    }, [billsList]);
+    }, [billsList, billsSearch]);
+
+    useEffect(() => {
+        const code = String(couponCode || "").trim();
+        if (!code || !company) {
+            setAppliedCoupon(null);
+            setCouponValidationMessage("");
+            return;
+        }
+
+        const timer = setTimeout(async () => {
+            try {
+                const checkDate = header.sales_date || new Date().toISOString().split("T")[0];
+                const res = await fetch(
+                    `/api/discounts/validate?code=${encodeURIComponent(code)}&date=${encodeURIComponent(checkDate)}&channel=pos`,
+                    {
+                        headers: { "x-tenant": company },
+                    }
+                );
+                const data = await res.json();
+                if (res.ok && data?.success && data?.data) {
+                    setAppliedCoupon({
+                        ...data.data,
+                        value: Number(data.data.value || 0),
+                        allowed_variants: Array.isArray(data.data.allowed_variants)
+                            ? data.data.allowed_variants.map((id: any) => Number(id))
+                            : [],
+                    });
+                    setCouponValidationMessage("");
+                } else {
+                    setAppliedCoupon(null);
+                    setCouponValidationMessage(data?.error || "Invalid or expired coupon");
+                }
+            } catch (err) {
+                console.error("Failed to validate coupon:", err);
+                setAppliedCoupon(null);
+                setCouponValidationMessage("Failed to validate coupon");
+            }
+        }, 350);
+
+        return () => clearTimeout(timer);
+    }, [couponCode, header.sales_date, company]);
 
     const billingTotals = useMemo(() => calculateSalesTotals(details), [details]);
+
+    const couponDiscountAmount = useMemo(() => {
+        if (!appliedCoupon) return 0;
+        const { applies_to, discount_type, value, allowed_variants } = appliedCoupon;
+
+        if (applies_to === "entire_order") {
+            const baseSubtotal = billingTotals.subtotal;
+            if (discount_type === "percentage") {
+                return roundMoney((baseSubtotal * value) / 100);
+            } else {
+                return roundMoney(Math.min(value, baseSubtotal));
+            }
+        } else {
+            const eligibleDetails = details.filter((d) =>
+                allowed_variants.includes(Number(d.product_id))
+            );
+            const eligibleSubtotal = eligibleDetails.reduce(
+                (sum, d) => sum + Number(d.amount || (Number(d.rate || 0) * Number(d.qty || 0)) || 0),
+                0
+            );
+            if (eligibleSubtotal <= 0) return 0;
+
+            if (discount_type === "percentage") {
+                return roundMoney((eligibleSubtotal * value) / 100);
+            } else {
+                return roundMoney(Math.min(value, eligibleSubtotal));
+            }
+        }
+    }, [appliedCoupon, billingTotals.subtotal, details]);
 
     const returnedCreditValue = useMemo(() => {
         return returnedItemsList.reduce(
@@ -466,8 +621,66 @@ export default function SalesForm() {
     }, [returnedItemsList]);
 
     const netTotalAmount = useMemo(() => {
-        return roundMoney(billingTotals.total - returnedCreditValue);
-    }, [billingTotals.total, returnedCreditValue]);
+        return roundMoney(Math.max(0, billingTotals.total - returnedCreditValue - couponDiscountAmount));
+    }, [billingTotals.total, returnedCreditValue, couponDiscountAmount]);
+
+    // Return credit worth more than the new items: the excess is refunded or goes to store credit
+    const refundDue = useMemo(
+        () =>
+            roundMoney(
+                Math.max(0, returnedCreditValue - Math.max(0, billingTotals.total - couponDiscountAmount))
+            ),
+        [returnedCreditValue, billingTotals.total, couponDiscountAmount]
+    );
+    const effectiveRefundTo: "cash" | "wallet" =
+        refundPolicy.posMode === "exchange_only" ? "wallet" : refundTo;
+
+    const walletPaymentModeId = useMemo(() => {
+        const mode = paymentModes.find(
+            (m) => String(getPaymentModeName(m) || "").trim() === WALLET_PAYMENT_MODE_NAME
+        );
+        return mode ? Number(mode.id) : null;
+    }, [paymentModes]);
+    const refundPayoutModes = useMemo(
+        () => paymentModes.filter((m) => Number(m.id) !== walletPaymentModeId),
+        [paymentModes, walletPaymentModeId]
+    );
+    const resolvedRefundPayoutModeId = refundPayoutModeId || (refundPayoutModes[0] ? String(refundPayoutModes[0].id) : "");
+
+    // Store refund policy (Settings > Refund policy)
+    useEffect(() => {
+        if (!company) return;
+        let active = true;
+        fetch(`/api/${company}/refund-policy`, { headers: { "x-tenant": company } })
+            .then((res) => (res.ok ? res.json() : null))
+            .then((data) => {
+                if (active && data?.success) setRefundPolicy(normalizeRefundPolicy(data.policy));
+            })
+            .catch(() => undefined);
+        return () => {
+            active = false;
+        };
+    }, [company]);
+
+    // Store credit (wallet) balance of the selected customer
+    useEffect(() => {
+        const customerId = String(header.customer_id || "");
+        if (!company || !customerId) return;
+        let active = true;
+        fetch(`/api/${company}/wallet?customer_id=${encodeURIComponent(customerId)}`, {
+            headers: { "x-tenant": company },
+        })
+            .then((res) => (res.ok ? res.json() : null))
+            .then((data) => {
+                if (active && data?.success) setWalletInfo({ customerId, balance: Number(data.balance || 0) });
+            })
+            .catch(() => undefined);
+        return () => {
+            active = false;
+        };
+    }, [company, header.customer_id]);
+    const walletBalance =
+        walletInfo && walletInfo.customerId === String(header.customer_id || "") ? walletInfo.balance : null;
 
     const {
         activeWarehouseId,
@@ -532,6 +745,22 @@ export default function SalesForm() {
             prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id]
         );
     };
+
+    const {
+        paginatedItems: lookupPaginatedItems,
+        totalPages: lookupTotalPages,
+        totalCount: lookupTotalCount,
+        currentPage: lookupCurrentPage,
+    } = useMemo(
+        () =>
+            paginateLookupSelectedFirst(
+                lookupFilteredItems,
+                (item) => selectedProducts.includes(item.id),
+                lookupPage,
+                lookupItemsPerPage
+            ),
+        [lookupFilteredItems, selectedProducts, lookupPage, lookupItemsPerPage]
+    );
 
     const applyBillingCalculation = useCallback(
         (row: SalesDetail) => {
@@ -796,12 +1025,28 @@ export default function SalesForm() {
                 barcodeMessage: found ? "" : `Barcode "${input}" not found.`,
                 barcodeValue: "",
             }));
+            setSearchFocused(false);
+            setSearchDropdownIndex(-1);
             setTimeout(() => {
                 qtyInputRef.current?.focus();
                 qtyInputRef.current?.select();
             }, 50);
         },
         [addOrIncrementByBarcode, barcodeValue]
+    );
+
+    const handleSelectDropdownItem = useCallback(
+        (item: (typeof allProducts)[0]) => {
+            const matchStr = item.barcode || item.product_code;
+            if (matchStr) {
+                addOrIncrementByBarcode(matchStr);
+            }
+            setFormState((prev) => ({ ...prev, barcodeValue: "" }));
+            setSearchFocused(false);
+            setSearchDropdownIndex(-1);
+            barcodeInputRef.current?.focus();
+        },
+        [addOrIncrementByBarcode]
     );
 
     useEffect(() => {
@@ -1190,6 +1435,12 @@ export default function SalesForm() {
             return Math.min(prev, details.length - 1);
         });
     }, [details.length]);
+ 
+    useEffect(() => {
+        if (showProductPopup) {
+            refreshProductLookup();
+        }
+    }, [showProductPopup, refreshProductLookup]);
 
     const updateRow = useCallback(
         (index: number, field: string, value: any) => {
@@ -1411,7 +1662,12 @@ export default function SalesForm() {
                     sold_qty: soldQty,
                     already_returned_qty: returnedQty,
                     available_qty: availableQty,
-                    unit_price: Number(d.rate || 0),
+                    // Credit per unit = what the customer paid for it (after discount, incl. GST); the
+                    // server recomputes this from the original bill when saving.
+                    unit_price:
+                        soldQty > 0 && Number(d.line_total || 0) > 0
+                            ? roundMoney(Number(d.line_total) / soldQty)
+                            : Number(d.rate || 0),
                     warehouse_id: d.warehouse_id || origHeader.warehouse_id || billAny.warehouse_id,
                     locator_id: d.locator_id || origHeader.locator_id || billAny.locator_id,
                     return_qty: 0,
@@ -1454,13 +1710,30 @@ export default function SalesForm() {
             });
         }
 
-        const normalizedTotalPaid = roundMoney(
-            payments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0)
-        );
-        const targetTotal = hasReturns ? netTotalAmount : Number(header.total_amount || 0);
-        if (targetTotal > 0 && normalizedTotalPaid - targetTotal > 0.01) {
-            newErrors.payments = "Paid amount cannot exceed grand total";
+        if (hasReturns && refundDue > 0) {
+            if (effectiveRefundTo === "cash" && !resolvedRefundPayoutModeId) {
+                newErrors.refund_mode = "Choose how the refund is paid";
+            }
         }
+        if (walletPaymentModeId) {
+            const walletUsed = payments
+                .filter((p) => Number(p.payment_mode_id) === walletPaymentModeId)
+                .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+            if (walletUsed > 0) {
+                if (walletBalance === null) {
+                    newErrors.wallet = "Store credit balance not loaded for this customer";
+                } else if (walletUsed > walletBalance + 0.001) {
+                    newErrors.wallet = `Store credit available is only ₹${walletBalance.toFixed(2)}`;
+                } else if (walletUsed > netTotalAmount + 0.001) {
+                    newErrors.wallet = "Store credit used is more than the bill amount";
+                }
+                if (newErrors.wallet) {
+                    newErrors[`payment_mode_${walletPaymentModeId}`] = newErrors.wallet;
+                }
+            }
+        }
+
+        // Allow payment amounts >= net total (excess will be calculated as Return Change)
         payments.forEach((payment) => {
             if (Number(payment.amount || 0) <= 0) {
                 newErrors[`payment_mode_${payment.payment_mode_id}`] = "Enter payment amount";
@@ -1478,6 +1751,9 @@ export default function SalesForm() {
         setReturnItems([]);
         setReturnedItemsList([]);
         setIsReturnSelectionView(false);
+        setReturnReason("");
+        setRefundTo("cash");
+        setRefundPayoutModeId("");
         setFormState((prev) => ({
             ...prev,
             header: {
@@ -1503,6 +1779,7 @@ export default function SalesForm() {
         }));
         resetLookupFilters();
         setLookupPage(1);
+        refreshProductLookup();
 
         if (company) {
             try {
@@ -1533,10 +1810,11 @@ export default function SalesForm() {
     type SaveOptions = {
         redirect?: boolean;
         reset?: boolean;
+        overrideStatus?: string;
     };
 
     const saveSales = async (printAfterSave: boolean, options: SaveOptions = {}) => {
-        const { redirect = true, reset = true } = options;
+        const { redirect = true, reset = true, overrideStatus } = options;
         updateUiState({ errorMessage: "" });
         if (!activeWarehouseId) {
             updateUiState({ errorMessage: "Warehouse not assigned for this user. Contact administrator." });
@@ -1587,10 +1865,32 @@ export default function SalesForm() {
                 discount_type: discountMode,
                 discount_amount: Number(row.discount || 0),
             }));
-            const payloadPayments = payments.map((payment) => ({
-                ...payment,
-                amount: Number(payment.amount || 0),
-            }));
+            // Inside saveSales() in SalesForm.tsx:
+            const payloadPayments = payments.map((payment) => {
+                const rawAmt = Number(payment.amount || 0);
+                return {
+                    ...payment,
+                    paid_amount: rawAmt,
+                    actual_amount: Math.min(rawAmt, netTotalAmount),
+                    return_change: balanceAmountstore,
+                    amount: rawAmt,
+                };
+            });
+
+            const finalHeader = {
+                ...header,
+                user_name: user?.name,
+                warehouse_id: selectedWarehouse?.id ?? activeWarehouseId ?? header.warehouse_id,
+                location_id: selectedWarehouse?.location_id ?? activeLocationId ?? header.location_id,
+                status: overrideStatus || (header.status === "Hold" ? "Entered" : header.status || "Entered"),
+                payment_status: calculatePaymentStatus(netTotalAmount, totalPaidAmount),
+                total_amount: Number(netTotalAmount.toFixed(2)),
+                return_change: balanceAmountstore,
+            };
+            if (overrideStatus) {
+                finalHeader.status = overrideStatus;
+            }
+
             const res = await fetch(url, {
                 method: method,
                 headers: {
@@ -1598,19 +1898,19 @@ export default function SalesForm() {
                     "x-tenant": company,
                 },
                 body: JSON.stringify({
-                    header: {
-                        ...header,
-                        user_name: user?.name,
-                        warehouse_id: selectedWarehouse?.id ?? activeWarehouseId ?? header.warehouse_id,
-                        location_id: selectedWarehouse?.location_id ?? activeLocationId ?? header.location_id,
-                        payment_status: calculatePaymentStatus(netTotalAmount, totalPaidAmount),
-                        total_amount: Number(netTotalAmount.toFixed(2)),
-                    },
+                    header: finalHeader,
                     details: payloadDetails,
                     payments: payloadPayments,
                     returns: returnedItemsList.length > 0 ? {
                         sales_invoice_id: returnSelectionBill?.id,
                         refund_amount: returnedCreditValue,
+                        reason: returnReason || null,
+                        coupon_discount: couponDiscountAmount,
+                        refund_to: effectiveRefundTo,
+                        refund_payment_mode_id:
+                            effectiveRefundTo === "cash" && refundDue > 0
+                                ? Number(resolvedRefundPayoutModeId) || null
+                                : null,
                         items: returnedItemsList.map((item) => ({
                             sales_invoice_line_id: item.id,
                             product_id: item.product_id,
@@ -1626,9 +1926,8 @@ export default function SalesForm() {
             if (!data.success) throw new Error(data.error || "Failed to save sales");
 
             const mergedHeader: SalesHeaderType = {
-                ...header,
-                sales_no: data.sales_no || header.sales_no,
-                user_name: user?.name || header.user_name,
+                ...finalHeader,
+                sales_no: data.sales_no || finalHeader.sales_no,
                 payment_status:
                     data.payment_status || calculatePaymentStatus(billingTotals.total, totalPaidAmount),
             };
@@ -1664,7 +1963,29 @@ export default function SalesForm() {
         }
     };
 
-    const handleSave = async (options: SaveOptions = {}) => saveSales(false, options);
+    // 1. Normal Save button handler
+    const handleSave = async (options: SaveOptions = {}) =>
+        saveSales(false, { overrideStatus: "Entered", ...options });
+
+    // 2. Save & Print button handler
+    const handleSaveAndPrint = async () => {
+        const savedBill = await handleSave({ redirect: false, reset: false, overrideStatus: "Entered" });
+        if (savedBill?.id) {
+            await printBill(savedBill.id);
+            if (company) {
+                router.replace(`/${company}/workspace/transactions/sales/add`);
+            }
+            await resetFormAfterSave();
+        }
+    };
+
+    // 3. Hold Bill button handler
+    const handleHoldBill = async () => {
+        const savedBill = await saveSales(false, { redirect: false, reset: true, overrideStatus: "Hold" });
+        if (savedBill?.id) {
+            notify(`Bill ${savedBill.sales_no} placed on Hold!`);
+        }
+    };
 
     const printBill = useCallback(
         async (billId: number) => {
@@ -1693,6 +2014,7 @@ export default function SalesForm() {
                         subtotal: Number(header.subtotal || 0),
                         tax_amount: Number(header.tax_amount || 0),
                         total_amount: Number(header.total_amount || 0),
+                        return_change: roundMoney(header.return_change || 0),
                     },
                     details: details.map((d: any) => ({
                         product_name: d.product_name,
@@ -1720,16 +2042,7 @@ export default function SalesForm() {
         [company, updateUiState]
     );
 
-    const handleSaveAndPrint = async () => {
-        const savedBill = await handleSave({ redirect: false, reset: false });
-        if (savedBill?.id) {
-            await printBill(savedBill.id);
-            if (company) {
-                router.replace(`/${company}/workspace/transactions/sales/add`);
-            }
-            await resetFormAfterSave();
-        }
-    };
+
 
     const handleSalesDateChange = (e: ChangeEvent<HTMLInputElement>) => {
         setHeader((prev) => ({
@@ -1744,6 +2057,12 @@ export default function SalesForm() {
 
     const handleBarcodeChange = (e: ChangeEvent<HTMLInputElement>) => {
         const nextValue = e.target.value;
+        if (nextValue.trim()) {
+            setSearchFocused(true);
+        } else {
+            setSearchFocused(false);
+        }
+        setSearchDropdownIndex(-1);
         setFormState((prev) => ({
             ...prev,
             barcodeValue: nextValue,
@@ -1752,6 +2071,41 @@ export default function SalesForm() {
     };
 
     const handleBarcodeKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+        if (isSearchDropdownOpen) {
+            if (e.key === "ArrowDown") {
+                e.preventDefault();
+                e.stopPropagation();
+                setSearchDropdownIndex((prev) =>
+                    prev + 1 >= searchDropdownResults.length ? 0 : prev + 1
+                );
+                return;
+            }
+            if (e.key === "ArrowUp") {
+                e.preventDefault();
+                e.stopPropagation();
+                setSearchDropdownIndex((prev) =>
+                    prev <= 0 ? searchDropdownResults.length - 1 : prev - 1
+                );
+                return;
+            }
+            if (e.key === "Enter" && searchDropdownIndex >= 0) {
+                e.preventDefault();
+                e.stopPropagation();
+                const selected = searchDropdownResults[searchDropdownIndex];
+                if (selected) {
+                    handleSelectDropdownItem(selected);
+                }
+                return;
+            }
+            if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setSearchFocused(false);
+                setSearchDropdownIndex(-1);
+                return;
+            }
+        }
+
         if (e.key === "Enter") {
             e.preventDefault();
             handleBarcodeSubmit();
@@ -1759,6 +2113,7 @@ export default function SalesForm() {
     };
 
     const handleOpenProductPopup = () => {
+        refreshProductLookup();
         updateUiState({ showProductPopup: true });
     };
 
@@ -1790,15 +2145,21 @@ export default function SalesForm() {
                 return;
             }
 
-            // Ctrl + S: Save
+            // Ctrl + S: Hold Bill
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
                 e.preventDefault();
-                handleSave();
+                handleHoldBill();
                 return;
             }
 
             // F8 / Esc: Quick Focus Barcode/Search Field
             if (e.key === "F8" || e.key === "Escape") {
+                if (e.key === "Escape" && isSearchDropdownOpenRef.current) {
+                    e.preventDefault();
+                    setSearchFocused(false);
+                    setSearchDropdownIndex(-1);
+                    return;
+                }
                 e.preventDefault();
                 barcodeInputRef.current?.focus();
                 return;
@@ -1839,7 +2200,7 @@ export default function SalesForm() {
             const isInput = targetTag === "input" || targetTag === "select" || targetTag === "textarea";
 
             if (e.key === "ArrowDown") {
-                if (!isInput || e.target === barcodeInputRef.current) {
+                if (!isSearchDropdownOpenRef.current && (!isInput || e.target === barcodeInputRef.current)) {
                     e.preventDefault();
                     setActiveLineIndex((prev) => {
                         if (prev === null) return 0;
@@ -1847,7 +2208,7 @@ export default function SalesForm() {
                     });
                 }
             } else if (e.key === "ArrowUp") {
-                if (!isInput || e.target === barcodeInputRef.current) {
+                if (!isSearchDropdownOpenRef.current && (!isInput || e.target === barcodeInputRef.current)) {
                     e.preventDefault();
                     setActiveLineIndex((prev) => {
                         if (prev === null || prev <= 0) return 0;
@@ -1959,7 +2320,7 @@ export default function SalesForm() {
 
                         <section className="rounded-xl border border-gray-200 bg-white px-4 py-3 shadow-sm">
                             <div className="grid gap-3 md:grid-cols-12">
-                                <div className="md:col-span-5">
+                                <div className="md:col-span-5 relative">
                                     <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-gray-500">
                                         Scan Item / Search Product (F8)
                                     </label>
@@ -1969,12 +2330,56 @@ export default function SalesForm() {
                                             ref={barcodeInputRef}
                                             type="text"
                                             value={barcodeValue}
+                                            onFocus={() => setSearchFocused(true)}
+                                            onBlur={() => setTimeout(() => setSearchFocused(false), 200)}
                                             onChange={handleBarcodeChange}
                                             onKeyDown={handleBarcodeKeyDown}
-                                            placeholder="Scan Barcode"
+                                            placeholder="Scan Barcode or type Name / SKU..."
                                             className="h-10 w-full rounded-lg border border-gray-200 pl-9 pr-3 text-sm outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
                                         />
                                     </div>
+
+                                    {isSearchDropdownOpen && (
+                                        <div
+                                            ref={dropdownListRef}
+                                            className="absolute left-0 right-0 z-50 mt-1 max-h-60 overflow-y-auto border bg-white rounded-lg shadow-xl divide-y"
+                                        >
+                                            {searchDropdownResults.map((item, index) => {
+                                                const isHighlighted = index === searchDropdownIndex;
+                                                return (
+                                                    <div
+                                                        key={item.id}
+                                                        onMouseDown={(e) => {
+                                                            e.preventDefault();
+                                                            handleSelectDropdownItem(item);
+                                                        }}
+                                                        onMouseEnter={() => setSearchDropdownIndex(index)}
+                                                        className={`p-3 cursor-pointer flex justify-between items-center text-sm transition-colors ${
+                                                            isHighlighted
+                                                                ? "bg-indigo-50 border-l-4 border-indigo-600 pl-2 text-indigo-900"
+                                                                : "hover:bg-indigo-50/50 text-gray-800"
+                                                        }`}
+                                                    >
+                                                        <div>
+                                                            <span className={`font-semibold block ${isHighlighted ? "text-indigo-900" : "text-gray-800"}`}>
+                                                                {item.product_name}
+                                                            </span>
+                                                            <span className="text-xs text-gray-500 font-mono">
+                                                                SKU: {item.product_code}
+                                                            </span>
+                                                        </div>
+                                                        {item.barcode && (
+                                                            <span className={`text-xs px-2 py-1 rounded font-mono ${
+                                                                isHighlighted ? "bg-indigo-100 text-indigo-700 font-semibold" : "bg-gray-100 text-gray-600"
+                                                            }`}>
+                                                                {item.barcode}
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
                                 </div>
                                 <div className="md:col-span-2">
                                     <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-gray-500">
@@ -2048,7 +2453,7 @@ export default function SalesForm() {
                                     {details.length} item{details.length === 1 ? "" : "s"} in bill
                                 </div>
                             </div>
-                             <SalesTable
+                            <SalesTable
                                 details={details}
                                 errors={errors}
                                 taxes={allTaxes}
@@ -2090,6 +2495,25 @@ export default function SalesForm() {
                                         <span>Total Return Credit</span>
                                         <span>{returnedCreditValue.toFixed(2)}</span>
                                     </div>
+                                    <label className="mt-3 flex flex-col gap-1 text-xs font-medium text-indigo-900">
+                                        Return reason
+                                        <select
+                                            value={returnReason}
+                                            onChange={(e) => setReturnReason(e.target.value)}
+                                            className="h-9 rounded-md border border-indigo-200 bg-white px-2 text-sm font-normal text-gray-800"
+                                        >
+                                            <option value="">Select reason</option>
+                                            {RETURN_REASONS.map((reason) => (
+                                                <option key={reason} value={reason}>
+                                                    {reason}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </label>
+                                    <p className="mt-2 text-[11px] text-indigo-700">
+                                        Credit is what the customer paid per item (after discount, incl. GST). A credit note
+                                        number is issued when the bill is saved.
+                                    </p>
                                 </div>
                             )}
                         </section>
@@ -2107,6 +2531,9 @@ export default function SalesForm() {
                                 </div>
                                 <div className="flex justify-between">
                                     <span>Total Qty</span>
+                                    <span className="font-medium">{details.reduce((sum, d) => sum + Number(d.qty || 0), 0)}</span>
+                                </div>
+                                <div className="flex justify-between">
                                     <span className="text-gray-500">Subtotal</span>
                                     <span>{billingTotals.subtotal.toFixed(2)}</span>
                                 </div>
@@ -2114,6 +2541,17 @@ export default function SalesForm() {
                                     <span className="text-gray-500">Discount</span>
                                     <span>-{billingTotals.discount.toFixed(2)}</span>
                                 </div>
+                                {couponDiscountAmount > 0 && (
+                                    <div className="mt-1 flex justify-between text-emerald-600 font-semibold">
+                                        <span>Coupon ({appliedCoupon?.coupon_code})</span>
+                                        <span>-{couponDiscountAmount.toFixed(2)}</span>
+                                    </div>
+                                )}
+                                {couponValidationMessage && !appliedCoupon && couponCode.trim() && (
+                                    <div className="text-[11px] text-red-500 text-right">
+                                        {couponValidationMessage}
+                                    </div>
+                                )}
                                 <div className="mt-1 flex justify-between">
                                     <span className="text-gray-500">Tax</span>
                                     <span>{billingTotals.tax.toFixed(2)}</span>
@@ -2134,160 +2572,254 @@ export default function SalesForm() {
                                         <span>{netTotalAmount.toFixed(2)}</span>
                                     </div>
                                 </div>
-                            </div>
-                                <div className="rounded-xl border border-gray-200 p-3 mt-3">
-                                    <label className="mb-2 block text-[11px] font-semibold uppercase tracking-wide text-gray-500">
-                                        Payment Mode (F4)
-                                    </label>
-                                    <div className="relative">
-                                        <button
-                                            type="button"
-                                            onClick={() => setPaymentPanelOpen((prev) => !prev)}
-                                            className="flex h-10 w-full items-center justify-between rounded-lg border border-gray-200 px-3 text-sm text-slate-700 hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                                        >
-                                            <span className="truncate font-medium">
-                                                {payments.length
-                                                    ? payments
-                                                        .map(
-                                                            (p) => `${p.payment_mode_name || "Payment"}: ₹${p.amount || 0}`
-                                                        )
-                                                        .join(" | ")
-                                                    : "Select payment mode"}
-                                            </span>
-                                            <span className="text-xs font-semibold text-blue-600">
-                                                {paymentPanelOpen ? "Close ▲" : "Open ▼"}
-                                            </span>
-                                        </button>
-
-                                        {paymentPanelOpen && (
-                                            <div className="absolute left-0 right-0 z-30 mt-2 rounded-xl border border-gray-200 bg-white p-3 shadow-xl">
-                                                <div className="max-h-72 space-y-2 overflow-auto pr-1">
-                                                    {paymentModes.map((mode, idx) => {
-                                                        const selectedPayment = payments.find(
-                                                            (p) => p.payment_mode_id === mode.id
-                                                        );
-                                                        const isSelected = Boolean(selectedPayment);
-
-                                                        return (
-                                                            <div
-                                                                key={mode.id}
-                                                                className={`flex items-center gap-3 rounded-lg border p-2 text-sm transition-colors ${isSelected
-                                                                    ? "border-blue-200 bg-blue-50/40"
-                                                                    : "border-gray-100 bg-white"
-                                                                    }`}
-                                                            >
-                                                                <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-700">
-                                                                    <input
-                                                                        type="checkbox"
-                                                                        checked={isSelected}
-                                                                        ref={(el) => {
-                                                                            paymentCheckboxRefs.current[idx] = el;
-                                                                        }}
-                                                                        onChange={(e) => {
-                                                                            togglePaymentMode(mode, e.target.checked);
-                                                                            if (e.target.checked) {
-                                                                                const currentPaid = payments.reduce(
-                                                                                    (acc, p) => acc + (Number(p.amount) || 0),
-                                                                                    0
-                                                                                );
-                                                                                const remaining = Math.max(
-                                                                                    0,
-                                                                                    billingTotals.total - currentPaid
-                                                                                );
-                                                                                updatePaymentAmount(
-                                                                                    mode.id,
-                                                                                    remaining === 0 ? "" : String(remaining)
-                                                                                );
-                                                                                setTimeout(() => {
-                                                                                    paymentAmountRefs.current[idx]?.focus();
-                                                                                }, 0);
-                                                                            }
-                                                                        }}
-                                                                        onKeyDown={(e) =>
-                                                                            handlePaymentItemKeyDown(idx, false, mode, e)
-                                                                        }
-                                                                        className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
-                                                                    />
-                                                                    <span>{getPaymentModeName(mode)}</span>
-                                                                </label>
-
-                                                                {isSelected && (
-                                                                    <div className="ml-auto flex items-center gap-1">
-                                                                        <span className="text-xs text-gray-400">₹</span>
-                                                                        <input
-                                                                            type="number"
-                                                                            min="0"
-                                                                            step="0.01"
-                                                                            ref={(el) => {
-                                                                                paymentAmountRefs.current[idx] = el;
-                                                                            }}
-                                                                            placeholder="Amount"
-                                                                            value={selectedPayment?.amount ?? ""}
-                                                                            onChange={(e) =>
-                                                                                updatePaymentAmount(mode.id, e.target.value)
-                                                                            }
-                                                                            onKeyDown={(e) =>
-                                                                                handlePaymentItemKeyDown(idx, true, mode, e)
-                                                                            }
-                                                                            className="h-8 w-28 rounded-md border border-gray-300 px-2 text-right text-sm font-semibold text-slate-800 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-                                                                        />
-                                                                    </div>
-                                                                )}
-                                                            </div>
-                                                        );
-                                                    })}
+                                {returnedItemsList.length > 0 && refundDue > 0 && (
+                                    <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">
+                                        <div className="flex justify-between text-sm font-bold">
+                                            <span>{effectiveRefundTo === "wallet" ? "To store credit" : "Refund to customer"}</span>
+                                            <span>{refundDue.toFixed(2)}</span>
+                                        </div>
+                                        {refundPolicy.posMode === "exchange_only" ? (
+                                            <p className="mt-1">
+                                                Store policy is exchange only: the balance is added to the customer&apos;s
+                                                store credit (wallet).
+                                            </p>
+                                        ) : (
+                                            <div className="mt-2 space-y-2">
+                                                <div className="flex gap-3">
+                                                    <label className="flex items-center gap-1">
+                                                        <input
+                                                            type="radio"
+                                                            checked={refundTo === "cash"}
+                                                            onChange={() => setRefundTo("cash")}
+                                                        />
+                                                        Pay back now
+                                                    </label>
+                                                    <label className="flex items-center gap-1">
+                                                        <input
+                                                            type="radio"
+                                                            checked={refundTo === "wallet"}
+                                                            onChange={() => setRefundTo("wallet")}
+                                                        />
+                                                        Store credit
+                                                    </label>
                                                 </div>
+                                                {refundTo === "cash" && (
+                                                    <select
+                                                        value={resolvedRefundPayoutModeId}
+                                                        onChange={(e) => setRefundPayoutModeId(e.target.value)}
+                                                        className="h-8 w-full rounded-md border border-amber-300 bg-white px-2 text-sm text-gray-800"
+                                                    >
+                                                        {refundPayoutModes.map((mode) => (
+                                                            <option key={mode.id} value={String(mode.id)}>
+                                                                {getPaymentModeName(mode)}
+                                                            </option>
+                                                        ))}
+                                                    </select>
+                                                )}
                                             </div>
                                         )}
+                                        {effectiveRefundTo === "wallet" && (
+                                            <p className="mt-1">Needs a registered customer with a mobile number.</p>
+                                        )}
+                                        {errors.refund_mode && <p className="mt-1 text-red-600">{errors.refund_mode}</p>}
                                     </div>
+                                )}
+                                {walletBalance !== null && walletBalance > 0 && (
+                                    <div className="mt-2 flex justify-between rounded-lg bg-emerald-50 px-2 py-1.5 text-xs font-medium text-emerald-800">
+                                        <span>Store credit available</span>
+                                        <span>₹{walletBalance.toFixed(2)}</span>
+                                    </div>
+                                )}
+                                {errors.wallet && <p className="mt-1 text-xs text-red-600">{errors.wallet}</p>}
+                            </div>
+                            <div className="rounded-xl border border-gray-200 p-3 mt-3">
+                                <label className="mb-2 block text-[11px] font-semibold uppercase tracking-wide text-gray-500">
+                                    Payment Mode (F4)
+                                </label>
+                                <div className="relative">
+                                    <button
+                                        type="button"
+                                        onClick={() => setPaymentPanelOpen((prev) => !prev)}
+                                        className="flex h-10 w-full items-center justify-between rounded-lg border border-gray-200 px-3 text-sm text-slate-700 hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-blue-100"
+                                    >
+                                        <span className="truncate font-medium">
+                                            {payments.length
+                                                ? payments
+                                                    .map(
+                                                        (p) => `${p.payment_mode_name || "Payment"}: ₹${p.amount || 0}`
+                                                    )
+                                                    .join(" | ")
+                                                : "Select payment mode"}
+                                        </span>
+                                        <span className="text-xs font-semibold text-blue-600">
+                                            {paymentPanelOpen ? "Close ▲" : "Open ▼"}
+                                        </span>
+                                    </button>
 
-                                    {errors.payments ? (
-                                        <p className="mt-2 text-xs text-red-500">{errors.payments}</p>
-                                    ) : null}
+                                    {paymentPanelOpen && (
+                                        <div className="absolute left-0 right-0 z-30 mt-2 rounded-xl border border-gray-200 bg-white p-3 shadow-xl">
+                                            <div className="max-h-72 space-y-2 overflow-auto pr-1">
+                                                {paymentModes.map((mode, idx) => {
+                                                    const selectedPayment = payments.find(
+                                                        (p) => p.payment_mode_id === mode.id
+                                                    );
+                                                    const isSelected = Boolean(selectedPayment);
+
+                                                    return (
+                                                        <div
+                                                            key={mode.id}
+                                                            className={`flex items-center gap-3 rounded-lg border p-2 text-sm transition-colors ${isSelected
+                                                                ? "border-blue-200 bg-blue-50/40"
+                                                                : "border-gray-100 bg-white"
+                                                                }`}
+                                                        >
+                                                            <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-700">
+                                                                <input
+                                                                    type="checkbox"
+                                                                    checked={isSelected}
+                                                                    ref={(el) => {
+                                                                        paymentCheckboxRefs.current[idx] = el;
+                                                                    }}
+                                                                    onChange={(e) => {
+                                                                        togglePaymentMode(mode, e.target.checked);
+                                                                        if (e.target.checked) {
+                                                                            const currentPaid = payments.reduce(
+                                                                                (acc, p) => acc + (Number(p.amount) || 0),
+                                                                                0
+                                                                            );
+                                                                            const remaining = Math.max(
+                                                                                0,
+                                                                                billingTotals.total - currentPaid
+                                                                            );
+                                                                            updatePaymentAmount(
+                                                                                mode.id,
+                                                                                remaining === 0 ? "" : String(remaining)
+                                                                            );
+                                                                            setTimeout(() => {
+                                                                                paymentAmountRefs.current[idx]?.focus();
+                                                                            }, 0);
+                                                                        }
+                                                                    }}
+                                                                    onKeyDown={(e) =>
+                                                                        handlePaymentItemKeyDown(idx, false, mode, e)
+                                                                    }
+                                                                    className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                                                                />
+                                                                <span>{getPaymentModeName(mode)}</span>
+                                                            </label>
+
+                                                            {isSelected && (
+                                                                <div className="ml-auto flex items-center gap-1">
+                                                                    <span className="text-xs text-gray-400">₹</span>
+                                                                    <input
+                                                                        type="number"
+                                                                        min="0"
+                                                                        step="0.01"
+                                                                        ref={(el) => {
+                                                                            paymentAmountRefs.current[idx] = el;
+                                                                        }}
+                                                                        placeholder="Amount"
+                                                                        value={selectedPayment?.amount ?? ""}
+                                                                        onChange={(e) =>
+                                                                            updatePaymentAmount(mode.id, e.target.value)
+                                                                        }
+                                                                        onKeyDown={(e) =>
+                                                                            handlePaymentItemKeyDown(idx, true, mode, e)
+                                                                        }
+                                                                        className="h-8 w-28 rounded-md border border-gray-300 px-2 text-right text-sm font-semibold text-slate-800 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                                                                    />
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+                                    )}
                                 </div>
-                                <div className="border-t border-gray-100 pt-2 mt-2">
-                                    <div className="flex justify-between">
-                                        <span>Paid</span>
-                                        <span>{totalPaidAmount.toFixed(2)}</span>
-                                    </div>
-                                    <div className="mt-1 flex justify-between">
-                                        <span>Balance Due</span>
-                                        <span>{balanceAmount.toFixed(2)}</span>
-                                    </div>
-                                    <div className="mt-1 flex justify-between">
-                                        <span>Extra Paid</span>
-                                        <span>{balanceAmountstore.toFixed(2)}</span>
-                                    </div>
+
+                                {errors.payments ? (
+                                    <p className="mt-2 text-xs text-red-500">{errors.payments}</p>
+                                ) : null}
+                            </div>
+                            <div className="border-t border-gray-100 pt-2 mt-2 space-y-1">
+                                <div className="flex justify-between">
+                                    <span>Paid</span>
+                                    <span>{totalPaidAmount.toFixed(2)}</span>
+                                </div>
+                                <div className="flex justify-between">
+                                    <span>Balance Due</span>
+                                    <span>{balanceAmount.toFixed(2)}</span>
+                                </div>
+                                <div className="flex justify-between font-semibold text-emerald-600">
+                                    <span>Change</span>
+                                    <span>{balanceAmountstore.toFixed(2)}</span>
+                                </div>
+                                <div className="flex justify-between items-center pt-1 border-t border-dashed border-gray-100">
+                                    <span>Payment Status</span>
+                                    {(() => {
+                                        const stat = calculatePaymentStatus(netTotalAmount, totalPaidAmount);
+                                        console.log("--- Billing Summary Variables ---");
+                                        console.log("Total Payable (netTotalAmount):", netTotalAmount);
+                                        console.log("Paid (totalPaidAmount):", totalPaidAmount);
+                                        console.log("Balance Due (balanceAmount):", balanceAmount);
+                                        console.log("Change (balanceAmountstore):", balanceAmountstore);
+                                        console.log("Payment Status (stat):", stat);
+                                        return (
+                                            <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10px] font-bold ${stat === "paid"
+                                                ? "bg-emerald-100 text-emerald-800"
+                                                : stat === "partial"
+                                                    ? "bg-amber-100 text-amber-800"
+                                                    : "bg-rose-100 text-rose-800"
+                                                }`}>
+                                                {stat.toUpperCase()}
+                                            </span>
+                                        );
+                                    })()}
                                 </div>
                             </div>
+                        </div>
 
                         <div className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">
-                                Actions
-                            </div>
-                            <div className="mt-3 grid grid-cols-3 gap-2">
-                                <button
-                                    type="submit"
-                                    className="inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-blue-600 px-3 text-sm font-medium text-white hover:bg-blue-700"
-                                >
-                                    <PlusIcon className="h-4 w-4" />
-                                    Save (Ctrl+S)
-                                </button>
+
+                            <div className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
+                                <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">
+                                    Actions
+                                </div>
+                                <div className="mt-3 grid grid-cols-3 gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={handleHoldBill}
+                                        className="inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-amber-500 px-3 text-sm font-medium text-white hover:bg-amber-600"
+                                    >
+                                        <PauseIcon className="h-3 w-3 shrink-0" />
+                                        <span>Hold (Ctrl+S)</span>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={handleSaveAndPrint}
+                                        className="inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-slate-900 px-3 text-sm font-medium text-white hover:bg-slate-800"
+                                    >
+                                        <PrinterIcon className="h-3 w-3 shrink-0" />
+                                        <span>Print (Ctrl+P)</span>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={resetFormAfterSave}
+                                        className="inline-flex h-11 items-center justify-center gap-2 rounded-lg border border-slate-200 px-3 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                                    >
+                                        <ArrowPathIcon className="h-3 w-3 shrink-0" />
+                                        <span>Reset (Alt+N)</span>
+                                    </button>
+                                </div>
                                 <button
                                     type="button"
-                                    onClick={handleSaveAndPrint}
-                                    className="inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-slate-900 px-3 text-sm font-medium text-white hover:bg-slate-800"
+                                    onClick={() => setBillSettingsOpen(true)}
+                                    className="mt-2 w-full text-right text-xs font-medium text-blue-600 hover:underline"
                                 >
-                                    <PrinterIcon className="h-4 w-4" />
-                                    Print (Ctrl+P)
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={resetFormAfterSave}
-                                    className="inline-flex h-11 items-center justify-center gap-2 rounded-lg border border-slate-200 px-3 text-sm font-medium text-slate-700 hover:bg-slate-50"
-                                >
-                                    <ArrowPathIcon className="h-4 w-4" />
-                                    Reset (Alt+N)
+                                    Bill settings
                                 </button>
                             </div>
                         </div>
@@ -2301,6 +2833,7 @@ export default function SalesForm() {
                 onAddSelected={addSelectedProducts}
                 errorMessage={popupError}
                 items={lookupPaginatedItems}
+                allItems={lookupItems}
                 loading={lookupLoading}
                 filters={lookupFilters}
                 onFiltersChange={(next) => {
@@ -2308,11 +2841,12 @@ export default function SalesForm() {
                     setLookupPage(1);
                 }}
                 categoryOptions={lookupCategoryOptions}
-                page={lookupPage}
+                page={lookupCurrentPage}
                 totalPages={lookupTotalPages}
                 itemsPerPage={lookupItemsPerPage}
                 totalCount={lookupTotalCount}
                 onPageChange={setLookupPage}
+                selectedCount={selectedProducts.length}
                 isSelected={(item) => selectedProducts.includes(item.id)}
                 onToggle={(item) => toggleProduct(item.id)}
                 onToggleAll={(checked, pageItems) => {
@@ -2389,13 +2923,20 @@ export default function SalesForm() {
                             className="absolute inset-0 bg-black/40"
                             onClick={() => updateUiState({ showBillsPanel: false })}
                         />
-                        <div className="absolute right-0 top-0 h-full w-[540px] bg-white shadow-2xl flex flex-col">
-                            <div className="flex items-center justify-between px-5 py-4 border-b">
-                                <div className="text-lg font-semibold">Previous Bills</div>
+                        <div className="absolute right-0 top-0 h-full w-[600px] bg-white shadow-2xl flex flex-col">
+                            <div className="flex items-center justify-between px-5 py-4 border-b gap-4">
+                                <div className="text-lg font-semibold whitespace-nowrap">Previous Bills</div>
+                                <input
+                                    type="text"
+                                    placeholder="Search by amt, name, date, no..."
+                                    value={billsSearch}
+                                    onChange={(e) => setBillsSearch(e.target.value)}
+                                    className="flex-1 max-w-xs rounded-md border border-gray-300 px-3 py-1 text-sm outline-none focus:border-blue-500"
+                                />
                                 <button
                                     type="button"
                                     onClick={() => updateUiState({ showBillsPanel: false })}
-                                    className="text-gray-500 hover:text-gray-800"
+                                    className="text-gray-500 hover:text-gray-800 text-sm font-medium"
                                 >
                                     Close
                                 </button>
@@ -2524,66 +3065,91 @@ export default function SalesForm() {
                                         {billsError && <div className="p-5 text-sm text-red-500">{billsError}</div>}
                                         {!billsLoading && !billsError && (
                                             <table className="w-full text-sm">
-                                                <thead className="bg-gray-50 text-gray-600 sticky top-0 border-b">
+                                                <thead className="bg-gray-50 text-gray-600 sticky top-0 border-b z-10 shadow-[0_1px_0_0_rgba(0,0,0,0.05)]">
                                                     <tr>
                                                         <th className="p-3 text-left font-semibold">Bill No</th>
                                                         <th className="p-3 text-left font-semibold">Customer</th>
                                                         <th className="p-3 text-left font-semibold">Date</th>
-                                                        <th className="p-3 text-right font-semibold">Total Amount</th>
+                                                        <th className="p-3 text-center font-semibold">Payment Status</th>
+                                                        <th className="p-3 text-right font-semibold">Total</th>
                                                         <th className="p-3 text-center font-semibold">Action</th>
                                                     </tr>
                                                 </thead>
                                                 <tbody>
                                                     {sortedBills.length === 0 && (
                                                         <tr>
-                                                            <td className="p-4 text-sm text-gray-400" colSpan={5}>
+                                                            <td className="p-4 text-sm text-gray-400" colSpan={6}>
                                                                 No bills available.
                                                             </td>
                                                         </tr>
                                                     )}
-                                                    {sortedBills.map((bill) => (
-                                                        <tr
-                                                            key={bill.id}
-                                                            className="border-t hover:bg-blue-50 transition"
-                                                        >
-                                                            <td
-                                                                onClick={() => handleSelectBill(bill)}
-                                                                className="p-3 font-medium text-gray-700 cursor-pointer"
+                                                    {sortedBills.map((bill) => {
+                                                        const isHold = bill.status === "Hold";
+                                                        const paymentStatus = bill.payment_status || "unpaid";
+
+                                                        return (
+                                                            <tr
+                                                                key={bill.id}
+                                                                className="border-t hover:bg-blue-50 transition"
                                                             >
-                                                                {bill.sales_no}
-                                                            </td>
-                                                            <td
-                                                                onClick={() => handleSelectBill(bill)}
-                                                                className="p-3 text-gray-600 cursor-pointer"
-                                                            >
-                                                                {bill.customer_name || bill.customer_id}
-                                                            </td>
-                                                            <td
-                                                                onClick={() => handleSelectBill(bill)}
-                                                                className="p-3 text-gray-600 cursor-pointer"
-                                                            >
-                                                                {formatDateLabel(bill.sales_date || bill.created_at)}
-                                                            </td>
-                                                            <td
-                                                                onClick={() => handleSelectBill(bill)}
-                                                                className="p-3 text-right font-semibold text-gray-700 cursor-pointer"
-                                                            >
-                                                                {Number(bill.total_amount || 0).toFixed(2)}
-                                                            </td>
-                                                            <td className="p-3 text-center">
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={(e) => {
-                                                                        e.stopPropagation();
-                                                                        void handleOpenReturnSelection(bill);
-                                                                    }}
-                                                                    className="inline-flex items-center gap-1 rounded bg-indigo-50 px-2.5 py-1 text-xs font-bold text-indigo-600 hover:bg-indigo-100 transition"
+                                                                <td
+                                                                    onClick={() => handleSelectBill(bill)}
+                                                                    className="p-3 font-medium text-gray-700 cursor-pointer"
                                                                 >
-                                                                    Return/Exch
-                                                                </button>
-                                                            </td>
-                                                        </tr>
-                                                    ))}
+                                                                    <div className="flex items-center gap-2">
+                                                                        {isHold && (
+                                                                            <span className="relative flex h-2.5 w-2.5" title="Payment Due / Bill on Hold">
+                                                                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                                                                                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
+                                                                            </span>
+                                                                        )}
+                                                                        <span>{bill.sales_no}</span>
+                                                                    </div>
+                                                                </td>
+                                                                <td
+                                                                    onClick={() => handleSelectBill(bill)}
+                                                                    className="p-3 text-gray-600 cursor-pointer"
+                                                                >
+                                                                    {bill.customer_name || bill.customer_id}
+                                                                </td>
+                                                                <td
+                                                                    onClick={() => handleSelectBill(bill)}
+                                                                    className="p-3 text-gray-600 cursor-pointer"
+                                                                >
+                                                                    {formatDateLabel(bill.sales_date || bill.created_at)}
+                                                                </td>
+                                                                {/* Status Badge */}
+                                                                <td className="p-3 text-center">
+                                                                    <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${paymentStatus === "paid"
+                                                                        ? "bg-emerald-100 text-emerald-800"
+                                                                        : paymentStatus === "partial"
+                                                                            ? "bg-amber-100 text-amber-800"
+                                                                            : "bg-rose-100 text-rose-800"
+                                                                        }`}>
+                                                                        {paymentStatus.toUpperCase()}
+                                                                    </span>
+                                                                </td>
+                                                                <td
+                                                                    onClick={() => handleSelectBill(bill)}
+                                                                    className="p-3 text-right font-semibold text-gray-700 cursor-pointer"
+                                                                >
+                                                                    {Number(bill.total_amount || 0).toFixed(2)}
+                                                                </td>
+                                                                <td className="p-3 text-center">
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation();
+                                                                            void handleOpenReturnSelection(bill);
+                                                                        }}
+                                                                        className="inline-flex items-center gap-1 rounded bg-indigo-50 px-2.5 py-1 text-xs font-bold text-indigo-600 hover:bg-indigo-100 transition"
+                                                                    >
+                                                                        Return/Exch
+                                                                    </button>
+                                                                </td>
+                                                            </tr>
+                                                        );
+                                                    })}
                                                 </tbody>
                                             </table>
                                         )}
@@ -2621,12 +3187,18 @@ export default function SalesForm() {
                     <kbd className="rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 text-xs text-white">Ctrl + P</kbd> Save & Print
                 </span>
                 <span className="flex items-center gap-1">
-                    <kbd className="rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 text-xs text-white">Ctrl + S</kbd> Save
+                    <kbd className="rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 text-xs text-white">Ctrl + S</kbd> Hold Bill
                 </span>
                 <span className="flex items-center gap-1">
                     <kbd className="rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 text-xs text-white">↑ / ↓</kbd> Navigate Items
                 </span>
             </div>
+
+            <PosBillSettingsModal
+                open={billSettingsOpen}
+                onClose={() => setBillSettingsOpen(false)}
+                company={company}
+            />
 
             {/* Thermal Print Portal (MUST be inside the main container div) */}
             {typeof document !== "undefined" &&

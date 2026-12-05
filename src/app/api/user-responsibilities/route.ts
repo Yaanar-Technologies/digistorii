@@ -4,6 +4,7 @@ import { getTenantSchema } from "@/lib/tenant";
 import {
   RESPONSIBILITY_ACCESS_FIELDS,
   ensureCompanyResponsibilities,
+  getCompanyPlanAccess,
   getResponsibilitiesForCompany,
 } from "@/lib/userResponsibilities";
 
@@ -28,8 +29,11 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: false, message: "Company not found" }, { status: 404 });
     }
 
-    const data = await getResponsibilitiesForCompany(client, companyId);
-    return NextResponse.json({ success: true, data });
+    const [data, planAccess] = await Promise.all([
+      getResponsibilitiesForCompany(client, companyId),
+      getCompanyPlanAccess(client, companyId),
+    ]);
+    return NextResponse.json({ success: true, data, planAccess });
   } catch (error: any) {
     return NextResponse.json(
       { success: false, message: error.message || "Failed to load responsibilities" },
@@ -66,20 +70,25 @@ export async function POST(req: NextRequest) {
     await client.query("BEGIN");
     transactionStarted = true;
     await ensureCompanyResponsibilities(client, companyId);
+    const planAccess = await getCompanyPlanAccess(client, companyId);
 
-    const insertValues = RESPONSIBILITY_ACCESS_FIELDS.map((field) => normalizeBool(body?.[field]));
+    const insertValues = RESPONSIBILITY_ACCESS_FIELDS.map((field) => {
+      if (field === "sales_billing_access" && !planAccess.pos_access) return false;
+      if (field === "ecommerce_access" && !planAccess.ecommerce_access) return false;
+      return normalizeBool(body?.[field]);
+    });
     const inserted = await client.query(
       `INSERT INTO public.user_responsibilities
        (
          company_id, responsibility_name, dashboard_access, purchase_access,
          inventory_access, sales_access, sales_billing_access, reports_access,
-         settings_access, is_system, created_at, updated_at
+         settings_access, ecommerce_access, finance_access, is_system, created_at, updated_at
        )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW(),NOW())
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW(),NOW())
        RETURNING
          id, company_id, responsibility_name, dashboard_access, purchase_access,
          inventory_access, sales_access, sales_billing_access, reports_access,
-         settings_access, is_system`,
+         settings_access, ecommerce_access, finance_access, is_system`,
       [companyId, responsibilityName, ...insertValues, normalizeBool(body?.is_system)]
     );
 

@@ -14,7 +14,7 @@ import {
 } from "@heroicons/react/24/outline";
 import { useTenant } from "@/context/TenantContext";
 import { apiFetch } from "@/lib/apiFetch";
-import { useProductLookup } from "@/hooks/useProductLookup";
+import { applyProductLookupFilters, findProductByBarcodeOrCode, useProductLookup } from "@/hooks/useProductLookup";
 import { usePagination } from "@/hooks/usePagination";
 import { attachRuleValidationListeners, getRuleValidationError } from "@/lib/formValidationRules";
 import type { ProductLookupItem } from "@/lib/product-lookup";
@@ -169,27 +169,18 @@ export default function StockAdjustmentPage() {
   );
 
   const filteredLookupItems = useMemo(() => {
-    const search = lookupFilters.search.trim().toLowerCase();
     const withoutSelected = lookupItems.filter((item) => !selectedVariantIdSet.has(item.variant_id));
-    return withoutSelected.filter((item) => {
-      const matchSearch = search
-        ? `${item.sku} ${item.name}`.toLowerCase().includes(search)
-        : true;
-      const matchType = lookupFilters.type ? item.type === lookupFilters.type : true;
-      const matchCategory = lookupFilters.category
-        ? String(item.category_name || "") === lookupFilters.category
-        : true;
-      const matchSource = lookupFilters.source ? item.source === lookupFilters.source : true;
-      return matchSearch && matchType && matchCategory && matchSource;
-    });
+    return applyProductLookupFilters(withoutSelected, lookupFilters);
   }, [lookupFilters, lookupItems, selectedVariantIdSet]);
 
   const sortedLookupItems = useMemo(() => {
     return [...filteredLookupItems].sort((a, b) => {
+      // A sort chosen in the lookup (e.g. newest GRN first) wins over the default order.
+      if (lookupFilters.sort) return 0;
       if (b.product_id !== a.product_id) return b.product_id - a.product_id;
       return b.variant_id - a.variant_id;
     });
-  }, [filteredLookupItems]);
+  }, [filteredLookupItems, lookupFilters.sort]);
 
   const lookupTotalCount = sortedLookupItems.length;
   const lookupTotalPages = Math.max(1, Math.ceil(lookupTotalCount / lookupItemsPerPage));
@@ -393,10 +384,12 @@ export default function StockAdjustmentPage() {
 
   const handleModalBarcodeSubmit = (value?: string) => {
     const barcode = String(value ?? barcodeValue).trim();
+    setBarcodeValue("");
     if (!barcode) return;
-    const match = lookupItems.find((item) => String(item.barcode || "") === barcode);
+    const match = findProductByBarcodeOrCode(lookupItems, barcode);
     if (!match) {
-      setBarcodeMessage(`Barcode "${barcode}" not found.`);
+      setBarcodeMessage("");
+      notify(`Product with barcode ${barcode} not found.`, { severity: "warning" });
       return;
     }
 
@@ -407,8 +400,8 @@ export default function StockAdjustmentPage() {
     }
 
     addProductToItems(match);
-    setSelectedVariantMap((prev) => ({ ...prev, [String(match.variant_id)]: true }));
-    setBarcodeValue("");
+    const key = String(match.variant_id);
+    setSelectedVariantMap((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
     setBarcodeMessage("");
   };
 
@@ -1090,6 +1083,7 @@ export default function StockAdjustmentPage() {
         onAddSelected={addSelectedProductsFromModal}
         errorMessage={productModalError}
         items={lookupPaginatedItems}
+        allItems={lookupItems}
         loading={lookupLoading}
         filters={lookupFilters}
         onFiltersChange={(next) => {

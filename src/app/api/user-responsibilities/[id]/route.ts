@@ -4,6 +4,7 @@ import { getTenantSchema } from "@/lib/tenant";
 import {
   RESPONSIBILITY_ACCESS_FIELDS,
   ensureCompanyResponsibilities,
+  getCompanyPlanAccess,
   getResponsibilityById,
 } from "@/lib/userResponsibilities";
 
@@ -80,8 +81,13 @@ export async function PUT(
     await client.query("BEGIN");
     transactionStarted = true;
     await ensureCompanyResponsibilities(client, companyId);
+    const planAccess = await getCompanyPlanAccess(client, companyId);
 
-    const updateValues = RESPONSIBILITY_ACCESS_FIELDS.map((field) => normalizeBool(body?.[field]));
+    const updateValues = RESPONSIBILITY_ACCESS_FIELDS.map((field) => {
+      if (field === "sales_billing_access" && !planAccess.pos_access) return false;
+      if (field === "ecommerce_access" && !planAccess.ecommerce_access) return false;
+      return normalizeBool(body?.[field]);
+    });
     const updated = await client.query(
       `UPDATE public.user_responsibilities
        SET
@@ -93,13 +99,15 @@ export async function PUT(
          sales_billing_access = $8,
          reports_access = $9,
          settings_access = $10,
-         is_system = $11,
+         ecommerce_access = $11,
+         finance_access = $12,
+         is_system = $13,
          updated_at = NOW()
        WHERE company_id = $1 AND id = $2
        RETURNING
          id, company_id, responsibility_name, dashboard_access, purchase_access,
          inventory_access, sales_access, sales_billing_access, reports_access,
-         settings_access, is_system`,
+         settings_access, ecommerce_access, finance_access, is_system`,
       [companyId, responsibilityId, responsibilityName, ...updateValues, normalizeBool(body?.is_system)]
     );
 

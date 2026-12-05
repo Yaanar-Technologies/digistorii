@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useTenant } from "@/context/TenantContext";
 import { useReactToPrint } from "react-to-print";
 import PrintGRN from "@/components/PrintGRN";
+import ProductTagPrintModal from "@/components/product-tags/ProductTagPrintModal";
 
 type GrnHeader = {
   id?: number;
@@ -42,6 +43,8 @@ export default function GRNView() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const grnId = searchParams.get("id");
+  // ?printTags=1 (set after saving a new GRN) opens the price-tag window straight away
+  const [tagsOpen, setTagsOpen] = useState(searchParams.get("printTags") === "1");
   const { company } = useTenant();
   const [header, setHeader] = useState<GrnHeader | null>(null);
   const [details, setDetails] = useState<GrnDetail[]>([]);
@@ -146,6 +149,14 @@ export default function GRNView() {
             className="bg-[var(--color-blue-600)] text-white px-5 py-2 rounded-lg shadow hover:opacity-90 transition"
           >
             Print / PDF
+          </button>
+          <button
+            type="button"
+            onClick={() => setTagsOpen(true)}
+            className="bg-[var(--color-blue-600)] text-white px-5 py-2 rounded-lg shadow hover:opacity-90 transition"
+            title="Print price tags for the items received on this GRN"
+          >
+            Print Tags
           </button>
 
         </div>
@@ -271,6 +282,14 @@ export default function GRNView() {
           </tbody>
         </table>
       </div>
+
+      <ProductTagPrintModal
+        open={tagsOpen && Boolean(header.id || grnId)}
+        onClose={() => setTagsOpen(false)}
+        company={company}
+        source={{ grnId: Number(header.id || grnId) }}
+        title={`Price Tags · ${header.grn_no}`}
+      />
 
       <div style={{ display: "none" }}>
         <PrintGRN

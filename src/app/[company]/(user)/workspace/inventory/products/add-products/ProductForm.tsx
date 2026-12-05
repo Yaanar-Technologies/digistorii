@@ -24,6 +24,7 @@ const CategorySelect = dynamic(() => import("../components/CategorySelect"));
 const VariantBarcodePrintModal = dynamic(
   () => import("../components/VariantBarcodePrintModal")
 );
+const ProductTagPrintModal = dynamic(() => import("@/components/product-tags/ProductTagPrintModal"));
 
 // import CategorySelect from "../components/CategorySelect";
 type Variant = {
@@ -32,8 +33,9 @@ type Variant = {
   size: string;
   sku: string;
   qty: string;
+  opening_stock?: string;
   low_stock_threshold: string;
-  backorders_allowed: boolean;
+  backorders_allowed: boolean | null;
   status: VariantStatus;
   barcode?: string;
 };
@@ -140,8 +142,9 @@ const EMPTY_VARIANT: Variant = {
   size: "",
   sku: "",
   qty: "0",
-  low_stock_threshold: "5",
-  backorders_allowed: false,
+  opening_stock: "0",
+  low_stock_threshold: "",
+  backorders_allowed: null,
   status: "draft",
   barcode: "",
 };
@@ -192,6 +195,7 @@ export function ProductForm({
   const [description, setDescription] = useState("");
   const [source, setSource] = useState<"own" | "vendor">("own");
   const [status, setStatus] = useState("1");
+  const [openingStock, setOpeningStock] = useState("0");
   const [variants, setVariants] = useState<Variant[]>([{ ...EMPTY_VARIANT }]);
   const [images, setImages] = useState<ProductImage[]>([{ ...EMPTY_IMAGE, is_primary: true }]);
   const [loading, setLoading] = useState(false);
@@ -234,6 +238,8 @@ export function ProductForm({
   const [printModalOpen, setPrintModalOpen] = useState(false);
   const [printTitle, setPrintTitle] = useState("Barcode Labels");
   const [printVariants, setPrintVariants] = useState<Variant[]>([]);
+  // Product price tags (MRP, barcode, legal details): variant ids to print, null = closed
+  const [tagVariantIds, setTagVariantIds] = useState<number[] | null>(null);
   const [variantBarcodeErrors, setVariantBarcodeErrors] = useState<Record<number, string>>({});
 
   const variantStatusOptions: { value: VariantStatus; label: string }[] = [
@@ -320,6 +326,7 @@ export function ProductForm({
       setDescription(data.product.description || "");
       setSource(data.product.source === "vendor" ? "vendor" : "own");
       setStatus(String(data.product.status || 1));
+      setOpeningStock(String(data.product.opening_stock ?? 0));
       console.log("data variants", data.variants)
       const loadedVariants = (data.variants || []).map((v: any) => ({
         id: v.id,
@@ -327,8 +334,9 @@ export function ProductForm({
         size: v.size || "",
         sku: v.sku || "",
         qty: String(v.qty ?? 0),
-        low_stock_threshold: String(v.low_stock_threshold ?? 5),
-        backorders_allowed: Boolean(v.backorders_allowed),
+        opening_stock: String(v.opening_stock ?? v.qty ?? 0),
+        low_stock_threshold: v.low_stock_threshold === null || v.low_stock_threshold === undefined ? "" : String(v.low_stock_threshold),
+        backorders_allowed: v.backorders_allowed === null || v.backorders_allowed === undefined ? null : Boolean(v.backorders_allowed),
         status: normalizeVariantStatus(v.status),
         barcode: v.barcode || "",
       }));
@@ -592,7 +600,7 @@ export function ProductForm({
     });
   }
 
-  function updateVariant(index: number, key: keyof Variant, value: string | boolean) {
+  function updateVariant(index: number, key: keyof Variant, value: string | boolean | null) {
     setVariants((prev) => prev.map((v, i) => (i === index ? { ...v, [key]: value } : v)));
   }
 
@@ -697,6 +705,7 @@ export function ProductForm({
     setDescription("");
     setSource("own");
     setStatus("1");
+    setOpeningStock("0");
     setVariants([{ ...EMPTY_VARIANT }]);
     setImages([{ ...EMPTY_IMAGE, is_primary: true }]);
     setMessage("");
@@ -749,7 +758,7 @@ export function ProductForm({
         if (err) currentErrors[`variant_color_${idx}`] = err;
       }
       if (v.size) {
-        const err = getRuleValidationError("alphanumeric", v.size);
+        const err = getRuleValidationError("alphanumeric-spaces-hyphens", v.size);
         if (err) currentErrors[`variant_size_${idx}`] = err;
       }
     });
@@ -776,9 +785,10 @@ export function ProductForm({
         size: v.size.trim(),
         sku: v.sku.trim(),
         barcode: normalizeBarcode(v.barcode),
-        qty: Number(v.qty),
-        low_stock_threshold: Number(v.low_stock_threshold || 5),
-        backorders_allowed: Boolean(v.backorders_allowed),
+        qty: Number(v.opening_stock || v.qty || 0),
+        opening_stock: Number(v.opening_stock || v.qty || 0),
+        low_stock_threshold: v.low_stock_threshold === "" || v.low_stock_threshold === null || v.low_stock_threshold === undefined ? null : Number(v.low_stock_threshold),
+        backorders_allowed: v.backorders_allowed,
         status: v.status,
       }))
       .filter((v) => v.color_id || v.size || v.sku);
@@ -811,6 +821,7 @@ export function ProductForm({
         height: height ? Number(height) : null,
         source,
         status: Number(status),
+        opening_stock: Number(openingStock || 0),
       };
 
       if (productType === "finished_good") {
@@ -1148,6 +1159,7 @@ export function ProductForm({
               {errors.hsn_code && <p className="text-red-500 text-xs mt-1">{errors.hsn_code}</p>}
             </div>
 
+
             <div className="md:col-span-2">
               <label className="mb-1 block text-sm font-medium text-gray-700">Description</label>
               <textarea
@@ -1251,6 +1263,20 @@ export function ProductForm({
                   Print All Barcodes
                 </button>
               ) : null}
+              {variants.some((variant) => Boolean(variant.id)) ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setTagVariantIds(
+                      variants.filter((variant) => Boolean(variant.id)).map((variant) => Number(variant.id))
+                    )
+                  }
+                  className="rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-700 hover:bg-gray-50"
+                  title="Print price tags with MRP, barcode and legal details"
+                >
+                  Print Price Tags
+                </button>
+              ) : null}
               {!readOnly ? (
                 <button
                   type="button"
@@ -1271,6 +1297,7 @@ export function ProductForm({
                   <th className="px-3 py-2">Size</th>
                   <th className="px-3 py-2">SKU (optional)</th>
                   <th className="px-3 py-2">Barcode</th>
+                  <th className="px-3 py-2">Opening Stock</th>
                   <th className="px-3 py-2">Low Stock Threshold</th>
                   <th className="px-3 py-2">Backorders Allowed</th>
                   <th className="px-3 py-2">Status</th>
@@ -1281,7 +1308,7 @@ export function ProductForm({
                 {variants.length === 0 ? (
                   <tr className="border-t border-gray-100">
                     <td
-                      colSpan={readOnly ? 7 : 8}
+                      colSpan={readOnly ? 8 : 9}
                       className="px-3 py-3 text-sm text-gray-500"
                     >
                       No variants added yet.
@@ -1334,7 +1361,7 @@ export function ProductForm({
                         ) : (
                           <>
                             <input
-                              data-rules="alphanumeric"
+                              data-rules="alphanumeric-spaces-hyphens"
                               data-field={`variant_size_${index}`}
                               data-optional="true"
                               value={variant.size}
@@ -1380,6 +1407,21 @@ export function ProductForm({
                       <td className="px-3 py-2">
                         <input
                           type="number"
+                          min="0"
+                          value={variant.opening_stock ?? variant.qty ?? "0"}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            updateVariant(index, "opening_stock", val);
+                            updateVariant(index, "qty", val);
+                          }}
+                          disabled={readOnly || Boolean(variant.id)}
+                          placeholder="0"
+                          className="w-full rounded border border-gray-300 px-2 py-1 disabled:bg-gray-100"
+                        />
+                      </td>
+                      <td className="px-3 py-2">
+                        <input
+                          type="number"
                           value={variant.low_stock_threshold}
                           onChange={(e) =>
                             updateVariant(index, "low_stock_threshold", e.target.value)
@@ -1389,17 +1431,23 @@ export function ProductForm({
                         />
                       </td>
                       <td className="px-3 py-2">
-                        <label className="inline-flex items-center gap-2 text-sm text-gray-700">
-                          <input
-                            type="checkbox"
-                            checked={variant.backorders_allowed}
-                            onChange={(e) =>
-                              updateVariant(index, "backorders_allowed", e.target.checked)
-                            }
-                            disabled={readOnly}
-                          />
-                          Allow
-                        </label>
+                        <select
+                          value={variant.backorders_allowed === null ? "inherit" : (variant.backorders_allowed ? "allow" : "deny")}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            updateVariant(
+                              index,
+                              "backorders_allowed",
+                              val === "inherit" ? null : (val === "allow" ? true : false)
+                            );
+                          }}
+                          disabled={readOnly}
+                          className="w-full rounded border border-gray-300 px-2 py-1 text-sm focus:outline-none disabled:bg-gray-100"
+                        >
+                          <option value="inherit">Inherit</option>
+                          <option value="allow">Allow</option>
+                          <option value="deny">Deny</option>
+                        </select>
                       </td>
                       <td className="px-3 py-2">
                         <select
@@ -1457,6 +1505,16 @@ export function ProductForm({
                                 </span>
                               </button>
                             ) : null}
+                            {variant.id ? (
+                              <button
+                                type="button"
+                                onClick={() => setTagVariantIds([Number(variant.id)])}
+                                className="rounded border border-gray-200 px-2 py-1 text-xs text-gray-600 hover:bg-gray-50"
+                                title="Print price tag"
+                              >
+                                Tag
+                              </button>
+                            ) : null}
                           </div>
                         </td>
                       ) : null}
@@ -1474,6 +1532,13 @@ export function ProductForm({
           variants={printVariants}
           productName={name}
           title={printTitle}
+        />
+        <ProductTagPrintModal
+          open={tagVariantIds !== null}
+          onClose={() => setTagVariantIds(null)}
+          company={company}
+          source={{ variantIds: tagVariantIds || [] }}
+          title={name ? `Price Tags · ${name}` : "Print Price Tags"}
         />
 
         {productType === "finished_good" ? (
@@ -1518,11 +1583,11 @@ export function ProductForm({
                           className="w-full font-sans"
                           getPopupContainer={(triggerNode) => triggerNode.parentNode}
                         />
-                        <Button icon={<PlusOutlined />} type="default" onClick={() => fileInputRef.current?.click()} />
+                        <Button icon={<PlusOutlined />} type="default" onClick={() => document.getElementById(`file-input-${index}`)?.click()} />
                       </div>
                       <input
                         type="file"
-                        ref={fileInputRef}
+                        id={`file-input-${index}`}
                         hidden
                         accept="image/*"
                         onChange={(e) => handleImageUpload(e, index)}

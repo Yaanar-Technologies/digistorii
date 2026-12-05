@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { randomBytes } from "crypto";
+import { createHmac, timingSafeEqual } from "crypto";
 import { pool } from "@/lib/db";
 import { hashPassword } from "@/lib/hash";
-import { ensureDB } from "@/lib/ensure-db";
+import { canAccessOnboarding } from "@/lib/onboardingAuth";
+import { createEcomSchema } from "@/lib/schema";
 import { ensureLocationTableShape } from "@/lib/locationSchema";
 import { normalizeBillingInterval, PLAN_CONFIG, SetupStage, getNextStepNumber, isValidSetupStage, } from "@/lib/onboarding";
 import {
@@ -27,16 +28,19 @@ type CompanyContext = {
   gst_number: string | null;
   pan_number: string | null;
   currency: string | null;
+  has_completed_guided_setup: boolean;
 };
 
 function toSetupStage(value: string | null | undefined): SetupStage {
   if (value && isValidSetupStage(value)) return value;
+  // Rows created while phone verification existed still carry the old stage.
+  if (value === "PHONE_VERIFIED") return "ACCOUNT_CREATED";
   return "ACCOUNT_CREATED";
 }
 
 async function getCompanyContext(client: any, company: string): Promise<CompanyContext> {
   const result = await client.query(
-    `SELECT id, company_name, subdomain_url, schema_name, setup_stage, gst_number, pan_number, currency
+    `SELECT id, company_name, subdomain_url, schema_name, setup_stage, gst_number, pan_number, currency, has_completed_guided_setup
      FROM public.companies
      WHERE subdomain_url = $1
      LIMIT 1`,
@@ -57,12 +61,13 @@ async function getCompanyContext(client: any, company: string): Promise<CompanyC
     gst_number: row.gst_number || null,
     pan_number: row.pan_number || null,
     currency: row.currency || null,
+    has_completed_guided_setup: Boolean(row.has_completed_guided_setup),
   };
 }
 
 async function getOwnerForCompany(client: any, companyId: number) {
   const owner = await client.query(
-    `SELECT id, phone, phone_verified
+    `SELECT id, name, email, phone
      FROM public.users
      WHERE company_id = $1
      ORDER BY id ASC
@@ -112,6 +117,7 @@ async function getPlanDetails(client: any, planId: number, billingInterval: stri
         ? Number(planRow.price_yearly || 0)
         : Number(planRow.price_monthly || 0),
     ecommerce_access: getBool("ecommerce_access", Boolean(fallback.ecommerce_access)),
+    pos_access: getBool("pos_access", planCode !== "ECOM"),
     max_users: getInt("max_users", Number(fallback.max_users || 5)),
     max_warehouses: getInt("max_warehouses", Number(fallback.max_warehouses || 1)),
     max_locations: getInt("max_locations", Number(fallback.max_locations || 1)),
@@ -125,6 +131,7 @@ async function getPlanForCompany(client: any, companyId: number) {
        cs.plan_code,
        (SELECT name FROM public.plans WHERE id = cs.plan_id) AS plan_name,
        cs.ecommerce_access,
+       COALESCE(cs.pos_access, TRUE) AS pos_access,
        cs.max_users,
        cs.max_warehouses,
        COALESCE(
@@ -145,7 +152,7 @@ async function getPlanForCompany(client: any, companyId: number) {
        cs.payment_status,
        cs.razorpay_order_id,
        cs.subscription_start,
-       cs.subscription_end
+       COALESCE(cs.subscription_end, cs.current_period_end) AS subscription_end
      FROM public.company_subscriptions cs
      WHERE cs.company_id = $1
      ORDER BY cs.updated_at DESC, cs.id DESC
@@ -169,10 +176,13 @@ function parseCompany(req: NextRequest): string {
 }
 
 export async function GET(req: NextRequest) {
-  await ensureDB();
+  //await ensureDB();
   const client = await pool.connect();
   try {
     const company = parseCompany(req);
+    if (!(await canAccessOnboarding(req, company))) {
+      return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
+    }
     const context = await getCompanyContext(client, company);
     await ensureCompanyResponsibilities(client, context.id);
 
@@ -185,21 +195,22 @@ export async function GET(req: NextRequest) {
     );
     const businessRow = businessSettings.rows[0] || null;
     const stateCode = getGstStateCodeForState(String(businessRow?.state || "").trim());
+    const gstAvailable = Boolean(businessRow?.gst_available);
 
     const rawGst = String(businessRow?.gst_number || "").trim();
 
     const gstNumber =
-      rawGst.length > 2
+      gstAvailable && rawGst
         ? normalizeGstin(rawGst, stateCode)
         : "";
 
     const panInput =
-      gstNumber
+      gstAvailable
         ? normalizePan(String(businessRow?.pan_number || "").trim())
         : "";
 
     const panNumber =
-      gstNumber
+      gstAvailable && gstNumber
         ? panInput || extractPanFromGstin(gstNumber)
         : "";
     const currency = context.currency || businessRow?.currency || null;
@@ -234,8 +245,6 @@ export async function GET(req: NextRequest) {
        WHERE company_id = $1 AND is_active = TRUE`,
       [context.id]
     );
-    const owner = await getOwnerForCompany(client, context.id);
-
     return NextResponse.json({
       success: true,
       company: {
@@ -245,17 +254,18 @@ export async function GET(req: NextRequest) {
         schema: context.schema_name,
         setup_stage: context.setup_stage,
         next_step: getNextStepNumber(context.setup_stage),
-        owner_phone: owner?.phone || null,
-        phone_verified: Boolean(owner?.phone_verified),
+        has_completed_guided_setup: context.has_completed_guided_setup,
+        owner_email: (await getOwnerForCompany(client, context.id))?.email || "",
       },
       subscription: subscription
         ? {
           plan_id: Number(subscription.plan_id),
           plan_code: subscription.plan_code,
-          plan_name: subscription.plan_code,
+          plan_name: subscription.plan_name || subscription.plan_code,
           subscription_end: subscription.subscription_end,
           subscription_start: subscription.subscription_start,
           ecommerce_access: Boolean(subscription.ecommerce_access),
+          pos_access: subscription.pos_access !== false,
           max_users: Number(subscription.max_users ?? 5),
           max_locations: Number(subscription.max_locations ?? subscription.max_warehouses ?? 1),
           max_warehouses: Number(subscription.max_warehouses ?? 1),
@@ -266,6 +276,7 @@ export async function GET(req: NextRequest) {
         : null,
       business_settings: {
         ...(businessRow || {}),
+        gst_available: gstAvailable,
         gst_number: gstNumber,
         pan_number: panNumber,
         currency,
@@ -288,7 +299,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  await ensureDB();
+  //await ensureDB();
   const client = await pool.connect();
   let transactionStarted = false;
   try {
@@ -300,6 +311,9 @@ export async function POST(req: NextRequest) {
     if (!company) {
       throw new Error("Company is required");
     }
+    if (!(await canAccessOnboarding(req, company))) {
+      return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
+    }
 
     const context = await getCompanyContext(client, company);
     await ensureCompanyResponsibilities(client, context.id);
@@ -307,27 +321,47 @@ export async function POST(req: NextRequest) {
     await client.query("BEGIN");
     transactionStarted = true;
 
-    if (step === "PHONE_VERIFIED") {
-      // Mark phone as verified and advance stage
-      const owner = await getOwnerForCompany(client, context.id);
-      if (!owner?.phone_verified) {
-        throw new Error("Phone number must be verified via OTP before proceeding");
-      }
-      await client.query(
-        `UPDATE public.companies
-         SET setup_stage = 'PHONE_VERIFIED', updated_at = NOW()
-         WHERE id = $1`,
-        [context.id]
-      );
-    } else if (step === "PLAN_SELECTED") {
+    if (step === "PLAN_SELECTED") {
       const requestedPlanId = Number(data?.plan_id || 0);
       const billingInterval = normalizeBillingInterval(data?.billing_interval);
       const plan = await getPlanDetails(client, requestedPlanId, billingInterval);
-      const paymentStatusInput = String(data?.payment_status || "").trim().toUpperCase();
-      const paymentStatus = paymentStatusInput === "SUCCESS" ? "paid" : "created";
-      const razorpayOrderId = String(data?.razorpay_order_id || "").trim() || null;
-      const razorpayPaymentId = String(data?.payment_id || "").trim() || null;
-      const razorpaySignature = String(data?.razorpay_signature || "").trim() || null;
+      const razorpayOrderId = String(data?.razorpay_order_id || "").trim();
+      const razorpayPaymentId = String(data?.payment_id || "").trim();
+      const razorpaySignature = String(data?.razorpay_signature || "").trim();
+
+      // The browser's word is not proof of payment: check Razorpay's signature and that
+      // the order was created by us for this company, plan and billing cycle.
+      const keySecret = process.env.RAZORPAY_KEY_SECRET;
+      if (!keySecret) {
+        throw new Error("Payment gateway is not configured");
+      }
+      if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+        throw new Error("Payment details are missing");
+      }
+      const expectedSignature = createHmac("sha256", keySecret)
+        .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+        .digest();
+      const givenSignature = Buffer.from(razorpaySignature, "hex");
+      if (
+        givenSignature.length !== expectedSignature.length ||
+        !timingSafeEqual(givenSignature, expectedSignature)
+      ) {
+        throw new Error("Payment verification failed");
+      }
+      const orderOwned = await client.query(
+        `SELECT id
+         FROM public.payments
+         WHERE razorpay_order_id = $1
+           AND company_id = $2
+           AND UPPER(plan_name) = $3
+           AND COALESCE(LOWER(billing_interval), 'monthly') = $4
+         LIMIT 1`,
+        [razorpayOrderId, context.id, plan.code, billingInterval]
+      );
+      if (!orderOwned.rowCount) {
+        throw new Error("Payment does not match this company and plan");
+      }
+      const paymentStatus = "paid";
       const periodStart = new Date();
       const periodEnd = new Date(periodStart);
       if (billingInterval === "yearly") {
@@ -343,6 +377,7 @@ export async function POST(req: NextRequest) {
            plan_id,
            plan_code,
            ecommerce_access,
+           pos_access,
            max_users,
            max_warehouses,
            max_locations,
@@ -352,17 +387,19 @@ export async function POST(req: NextRequest) {
            razorpay_order_id,
            subscription_start,
            subscription_end,
+           grace_period_end_date,
           status,
            current_period_start,
            current_period_end,
            updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'ACTIVE', $12, $13, NOW())
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14::timestamp + INTERVAL '3 days', 'ACTIVE', $13, $14, NOW())
          ON CONFLICT (company_id) DO UPDATE
          SET
            plan_id = EXCLUDED.plan_id,
            plan_code = EXCLUDED.plan_code,
            ecommerce_access = EXCLUDED.ecommerce_access,
+           pos_access = EXCLUDED.pos_access,
            max_users = EXCLUDED.max_users,
            max_warehouses = EXCLUDED.max_warehouses,
            max_locations = EXCLUDED.max_locations,
@@ -372,16 +409,18 @@ export async function POST(req: NextRequest) {
            razorpay_order_id = EXCLUDED.razorpay_order_id,
            subscription_start = EXCLUDED.subscription_start,
            subscription_end = EXCLUDED.subscription_end,
+           grace_period_end_date = EXCLUDED.grace_period_end_date,
            current_period_start = EXCLUDED.current_period_start,
            current_period_end = EXCLUDED.current_period_end,
            status = 'ACTIVE',
            updated_at = NOW()
-         RETURNING id`,
+         RETURNING id `,
         [
           context.id,
           plan.id,
           plan.code,
           plan.ecommerce_access,
+          plan.pos_access,
           plan.max_users,
           plan.max_warehouses,
           plan.max_locations,
@@ -394,6 +433,10 @@ export async function POST(req: NextRequest) {
         ]
       );
       const subscriptionId = Number(subscriptionUpsert.rows[0]?.id || 0);
+
+      if (plan.ecommerce_access) {
+        await createEcomSchema(client, context.schema_name, context.id);
+      }
 
       await client.query(
         `WITH latest_payment AS (
@@ -441,12 +484,29 @@ export async function POST(req: NextRequest) {
         [context.id, plan.code]
       );
     } else if (step === "BUSINESS_SETUP") {
-      const stateCode = getGstStateCodeForState(String(data?.state || "").trim());
-      const gstNumber = normalizeGstin(String(data?.gst_number || "").trim(), stateCode);
-      const panInput = normalizePan(String(data?.pan_number || "").trim());
-      const panNumber = gstNumber ? panInput || extractPanFromGstin(gstNumber) : "";
-      const currency = String(data?.currency || "").trim().toUpperCase() || null;
-
+      const paidSubscription = await getPlanForCompany(client, context.id);
+      if (String(paidSubscription?.payment_status || "").toLowerCase() !== "paid") {
+        throw new Error("Complete payment before entering business details");
+      }
+      const gstAvailable = Boolean(data?.gst_available);
+      const state = String(data?.state || "").trim();
+      const currency =
+        String(data?.currency || "").trim().toUpperCase() || null;
+      let gstNumber = "";
+      let panNumber = "";
+      if (gstAvailable) {
+        const stateCode = getGstStateCodeForState(state);
+        gstNumber = normalizeGstin(
+          String(data?.gst_number || "").trim(),
+          stateCode
+        );
+        const panInput = normalizePan(
+          String(data?.pan_number || "").trim()
+        );
+        panNumber = gstNumber
+          ? panInput || extractPanFromGstin(gstNumber)
+          : "";
+      }
       // if (gstNumber && !isValidGstin(gstNumber)) {
       //   throw new Error("GST number must match the format 33AAAAA9999A1Z5");
       // }
@@ -470,41 +530,74 @@ export async function POST(req: NextRequest) {
       }
 
       const payload = {
-        gst_number: gstNumber || null,
-        pan_number: panNumber || null,
-        business_address: String(data?.business_address || "").trim() || null,
-        city: String(data?.city || "").trim() || null,
-        state: String(data?.state || "").trim() || null,
-        country: String(data?.country || "").trim() || null,
-        timezone: String(data?.timezone || "").trim() || null,
-        invoice_prefix: String(data?.invoice_prefix || "").trim() || null,
+        gst_available: gstAvailable,
+        gst_number: gstAvailable ? gstNumber : null,
+        pan_number: gstAvailable ? panNumber : null,
+
+        business_address:
+          String(data?.business_address || "").trim() || null,
+
+        city:
+          String(data?.city || "").trim() || null,
+
+        state:
+          state || null,
+
+        country: "India",
+
+        timezone:
+          String(data?.timezone || "").trim() || null,
+
+        invoice_prefix:
+          String(data?.invoice_prefix || "").trim() || null,
       };
 
       await client.query(
         `UPDATE public.companies
-         SET gst_number = $2,
-             pan_number = $3,
-             address =$4, city =$5,country=$6,currency=$7,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [context.id, payload.gst_number, payload.pan_number, payload.business_address, payload.city, payload.country, currency]
+    SET gst_available = $2,
+        gst_number = $3,
+        pan_number = $4,
+        address = $5,
+        city = $6,
+        state = $7,
+        country = $8,
+        currency = $9,
+        year_type = COALESCE(year_type, 'fiscal'),
+        updated_at = NOW()
+    WHERE id = $1`,
+        [
+          context.id,
+          payload.gst_available,
+          payload.gst_number,
+          payload.pan_number,
+          payload.business_address,
+          payload.city,
+          payload.state,
+          payload.country,
+          currency
+        ]
       );
-
       const existingBusiness = await client.query(
         `SELECT id FROM "${context.schema_name}".business_settings ORDER BY id ASC LIMIT 1`
       );
       if (existingBusiness.rowCount) {
         await client.query(
           `UPDATE "${context.schema_name}".business_settings
-           SET business_address = $1,
-               city = $2,
-               state = $3,
-               country = $4,
-               timezone = $5,
-               invoice_prefix = $6,
-               updated_at = NOW()
-           WHERE id = $7`,
+SET gst_available = $1,
+    gst_number = $2,
+    pan_number = $3,
+    business_address = $4,
+    city = $5,
+    state = $6,
+    country = $7,
+    timezone = $8,
+    invoice_prefix = $9,
+    updated_at = NOW()
+WHERE id = $10`,
           [
+            payload.gst_available,
+            payload.gst_number,
+            payload.pan_number,
             payload.business_address,
             payload.city,
             payload.state,
@@ -517,9 +610,24 @@ export async function POST(req: NextRequest) {
       } else {
         await client.query(
           `INSERT INTO "${context.schema_name}".business_settings
-           (business_address, city, state, country, timezone, invoice_prefix, created_at, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,NOW(),NOW())`,
+(
+  gst_available,
+  gst_number,
+  pan_number,
+  business_address,
+  city,
+  state,
+  country,
+  timezone,
+  invoice_prefix,
+  created_at,
+  updated_at
+)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW(),NOW())`,
           [
+            payload.gst_available,
+            payload.gst_number,
+            payload.pan_number,
             payload.business_address,
             payload.city,
             payload.state,
@@ -536,6 +644,70 @@ export async function POST(req: NextRequest) {
          WHERE id = $1`,
         [context.id]
       );
+
+      // Auto-create default location and warehouse if they don't exist
+      let locationId: number | null = null;
+      let warehouseId: number | null = null;
+
+      const locCheck = await client.query(`SELECT id FROM "${context.schema_name}".locations WHERE is_default = TRUE LIMIT 1`);
+      if (locCheck.rowCount) {
+        locationId = locCheck.rows[0].id;
+      } else {
+        const locationInsert = await client.query(
+          `INSERT INTO "${context.schema_name}".locations
+           (
+             name, type, same_as_registered, same_as_bill_to,
+             registered_address_line_1, registered_country, registered_state, registered_city,
+             is_default, created_at, updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())
+           RETURNING id`,
+          ["Main Branch", "global", true, true, payload.business_address, payload.country, payload.state, payload.city, true]
+        );
+        locationId = locationInsert.rows[0].id;
+      }
+
+      const whCheck = await client.query(`SELECT id FROM "${context.schema_name}".warehouses WHERE is_default = TRUE LIMIT 1`);
+      if (whCheck.rowCount) {
+        warehouseId = whCheck.rows[0].id;
+      } else {
+        const warehouseInsert = await client.query(
+          `INSERT INTO "${context.schema_name}".warehouses
+           (
+             code, name, location_id, type, 
+             same_as_ship_to, address_line_1, address_line_2, city, state, country, pincode,
+             is_default, created_at, updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW())
+           RETURNING id`,
+          [
+            "WH001",
+            "Default Warehouse",
+            locationId,
+            "global",
+            true,
+            payload.business_address,
+            null,
+            payload.city,
+            payload.state,
+            payload.country,
+            null,
+            true
+          ]
+        );
+        warehouseId = warehouseInsert.rows[0].id;
+      }
+
+      const owner = await getOwnerForCompany(client, context.id);
+      if (owner?.id) {
+        await client.query(
+          `UPDATE public.company_user_map
+           SET location_id = COALESCE(location_id, $1),
+               warehouse_id = COALESCE(warehouse_id, $2)
+           WHERE company_id = $3 AND user_id = $4`,
+          [locationId, warehouseId, context.id, owner.id]
+        );
+      }
     } else if (step === "LOCATION_SETUP") {
       const subscription = await getPlanForCompany(client, context.id);
       const maxLocations = Number(
@@ -650,7 +822,13 @@ export async function POST(req: NextRequest) {
       }
 
       const warehouseName = String(data?.name || data?.warehouse_name || "").trim();
-      const warehouseAddress = String(data?.address || "").trim();
+      let warehouseAddressLine1 = String(data?.address_line_1 || "").trim();
+      let warehouseAddressLine2 = String(data?.address_line_2 || "").trim();
+      let warehouseCity = String(data?.city || "").trim();
+      let warehouseState = String(data?.state || "").trim();
+      let warehouseCountry = String(data?.country || "India").trim();
+      let warehousePincode = String(data?.pincode || "").trim();
+      const sameAsShipTo = Boolean(data?.same_as_ship_to ?? true);
       const warehouseCodeInput = String(data?.code || "").trim();
       const isDefault = Boolean(data?.is_default ?? true);
       if (!warehouseName) {
@@ -682,12 +860,22 @@ export async function POST(req: NextRequest) {
         locationId = Number(defaultLocation.rows[0].id);
       }
       const locationExists = await client.query(
-        `SELECT id FROM "${context.schema_name}".locations WHERE id = $1`,
+        `SELECT id, ship_address_line_1, ship_address_line_2, ship_city, ship_state, ship_country, ship_pincode FROM "${context.schema_name}".locations WHERE id = $1`,
         [locationId]
       );
       if (!locationExists.rowCount) {
         throw new Error("Selected location does not exist");
       }
+      if (sameAsShipTo) {
+        const loc = locationExists.rows[0];
+        warehouseAddressLine1 = loc.ship_address_line_1 || "";
+        warehouseAddressLine2 = loc.ship_address_line_2 || "";
+        warehouseCity = loc.ship_city || "";
+        warehouseState = loc.ship_state || "";
+        warehouseCountry = loc.ship_country || "India";
+        warehousePincode = loc.ship_pincode || "";
+      }
+
       const warehouseCode = warehouseCodeInput || `WH${String(currentCount + 1).padStart(3, "0")}`;
       const duplicateWarehouseCode = await client.query(
         `SELECT id FROM "${context.schema_name}".warehouses
@@ -702,15 +890,19 @@ export async function POST(req: NextRequest) {
       const warehouseInsert = await client.query(
         `INSERT INTO "${context.schema_name}".warehouses
          (
-           code, name, location_id, type, address, is_default,
+           code, name, location_id, type, 
+           same_as_ship_to, address_line_1, address_line_2, city, state, country, pincode,
+           is_default,
            effective_from, effective_to, description, landline, mobile_no, fax, email,
            contact_person_name, contact_person_mobile, contact_person_email,
            created_at, updated_at
          )
          VALUES (
-           $1, $2, $3, $4, $5, $6,
-           $7, $8, $9, $10, $11, $12, $13,
-           $14, $15, $16,
+           $1, $2, $3, $4, 
+           $5, $6, $7, $8, $9, $10, $11,
+           $12,
+           $13, $14, $15, $16, $17, $18, $19,
+           $20, $21, $22,
            NOW(), NOW()
          )
            RETURNING id`,
@@ -719,11 +911,17 @@ export async function POST(req: NextRequest) {
           warehouseName,
           locationId,
           String(data?.type || "global").trim() || "global",
-          warehouseAddress || null,
+          sameAsShipTo,
+          warehouseAddressLine1 || null,
+          warehouseAddressLine2 || null,
+          warehouseCity || null,
+          warehouseState || null,
+          warehouseCountry || null,
+          warehousePincode || null,
           isDefault,
           String(data?.effective_from || "").trim() || null,
           String(data?.effective_to || "").trim() || null,
-          String(data?.description || "").trim() || warehouseAddress || null,
+          String(data?.description || "").trim() || null,
           String(data?.landline || "").trim() || null,
           String(data?.mobile_no || "").trim() || null,
           String(data?.fax || "").trim() || null,
@@ -900,16 +1098,8 @@ export async function POST(req: NextRequest) {
         [context.id]
       );
     } else if (step === "LIVE") {
-      const subscription = await getPlanForCompany(client, context.id);
-      if (!subscription || String(subscription.payment_status || "").toLowerCase() !== "paid") {
-        throw new Error("Payment must be completed before launch");
-      }
-      await client.query(
-        `UPDATE public.companies
-         SET setup_stage = 'LIVE', updated_at = NOW()
-         WHERE id = $1`,
-        [context.id]
-      );
+      // Only the emailed verification link may take a workspace live (/api/verify-company).
+      throw new Error("Verify your email to launch the workspace");
     } else {
       throw new Error("Unsupported onboarding step");
     }
@@ -928,8 +1118,9 @@ export async function POST(req: NextRequest) {
         ? {
           plan_id: Number(subscription.plan_id),
           plan_code: subscription.plan_code,
-          plan_name: subscription.plan_code,
+          plan_name: subscription.plan_name || subscription.plan_code,
           ecommerce_access: Boolean(subscription.ecommerce_access),
+          pos_access: subscription.pos_access !== false,
           max_users: Number(subscription.max_users ?? 5),
           max_locations: Number(subscription.max_locations ?? subscription.max_warehouses ?? 1),
           max_warehouses: Number(subscription.max_warehouses ?? 1),

@@ -78,9 +78,9 @@ export async function saveImageMasterFiles(
   tenant: string,
   files: File[]
 ): Promise<ImageMasterUpload[]> {
+  const saved: ImageMasterUpload[] = [];
   const dir = getImageMasterDir(tenant);
   await ensureDir(dir);
-  const saved: ImageMasterUpload[] = [];
 
   for (const file of files) {
     const original = sanitizeFilename(file.name);
@@ -139,3 +139,15 @@ export async function resolveAndCopyImageFromMaster(options: {
     safeName
   )}`;
 }
+
+export function normalizeImageUrl(url: string | null | undefined): string {
+  if (!url) return "";
+  const trimmed = String(url).trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith("/uploads/")) return trimmed;
+  if (trimmed.startsWith("uploads/")) return `/${trimmed}`;
+  if (trimmed.startsWith("/")) return trimmed;
+  return `/uploads/${trimmed}`;
+}
+

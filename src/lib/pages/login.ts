@@ -9,7 +9,7 @@ export async function loginUser(company: string, email: string, password: string
 
     // Get schema for company
     const companyData = await pool.query(
-      "SELECT id,schema_name,company_name FROM public.companies WHERE subdomain_url = $1",
+      "SELECT id,schema_name,company_name,has_completed_guided_setup FROM public.companies WHERE subdomain_url = $1",
       [company]
     );
     console.log("Company data:", companyData);
@@ -64,6 +64,7 @@ export async function loginUser(company: string, email: string, password: string
     //   [user.id]
     // );
     // const settings = settingsRes.rows[0] || {};
+
     const userMapResult = await pool.query(
       `SELECT
        cum.location_id,
@@ -76,7 +77,9 @@ export async function loginUser(company: string, email: string, password: string
        r.sales_access,
        r.sales_billing_access,
        r.reports_access,
-       r.settings_access
+       r.settings_access,
+       r.ecommerce_access,
+       COALESCE(r.finance_access, FALSE) AS finance_access
      FROM public.company_user_map cum
      LEFT JOIN public.users u
        ON u.id = cum.user_id
@@ -100,7 +103,9 @@ export async function loginUser(company: string, email: string, password: string
          sales_access,
          sales_billing_access,
          reports_access,
-         settings_access
+         settings_access,
+         ecommerce_access,
+         COALESCE(finance_access, FALSE) AS finance_access
        FROM public.user_responsibilities
        WHERE id = $1 AND company_id = $2
        LIMIT 1`,
@@ -108,10 +113,29 @@ export async function loginUser(company: string, email: string, password: string
       );
       mappedUser = responsibilityResult.rows[0] || {};
     }
+    let defaultLocationId = mappedUser.location_id ?? null;
+    let defaultWarehouseId = mappedUser.warehouse_id ?? null;
 
+    if (!defaultLocationId || !defaultWarehouseId) {
+      try {
+        const defaultLocRes = await pool.query(`SELECT id FROM "${schema}".locations WHERE is_default = TRUE LIMIT 1`);
+        if (defaultLocRes.rowCount) {
+          defaultLocationId = defaultLocationId ?? defaultLocRes.rows[0].id;
+        }
+
+        const defaultWhRes = await pool.query(`SELECT id FROM "${schema}".warehouses WHERE is_default = TRUE LIMIT 1`);
+        if (defaultWhRes.rowCount) {
+          defaultWarehouseId = defaultWarehouseId ?? defaultWhRes.rows[0].id;
+        }
+      } catch (err) {
+        console.error("Failed to fetch default location/warehouse", err);
+      }
+    }
     const subscriptionResult = await pool.query(
       `SELECT
        cs.plan_id,
+       cs.ecommerce_access,
+       COALESCE(cs.pos_access, TRUE) AS pos_access,
        COALESCE(
          cs.max_warehouses,
          (
@@ -156,9 +180,11 @@ export async function loginUser(company: string, email: string, password: string
         real_company_name: realCompanyName,
         company_name: company,
         subdomain_url: company,
-        location_id: mappedUser.location_id ?? null,
-        warehouse_id: mappedUser.warehouse_id ?? null,
+        location_id: defaultLocationId,
+        warehouse_id: defaultWarehouseId,
         plan_id: subscription.plan_id ?? null,
+        ecommerce_access: Boolean(subscription.ecommerce_access),
+        pos_access: subscription.pos_access !== false,
         max_warehouse: maxWarehouse,
         max_location: maxLocation,
         max_warehouses: maxWarehouse,
@@ -169,6 +195,7 @@ export async function loginUser(company: string, email: string, password: string
         phone: user.phone,
         responsibility_id: mappedUser.responsibility_id ?? user.responsibility_id ?? null,
         responsibility_name: mappedUser.responsibility_name ?? null,
+        has_completed_guided_setup: Boolean(companyData.rows[0].has_completed_guided_setup),
         permissions: {
           dashboard_access: Boolean(mappedUser.dashboard_access),
           purchase_access: Boolean(mappedUser.purchase_access),
@@ -177,7 +204,10 @@ export async function loginUser(company: string, email: string, password: string
           sales_billing_access: Boolean(mappedUser.sales_billing_access),
           reports_access: Boolean(mappedUser.reports_access),
           settings_access: Boolean(mappedUser.settings_access),
+          ecommerce_access: Boolean(mappedUser.ecommerce_access),
+          finance_access: Boolean(mappedUser.finance_access) || mappedUser.responsibility_name === "Admin" || mappedUser.responsibility_name === "finance_team",
         },
+
         // default_warehouse_id: settings.default_warehouse_id ?? null,
         // default_locator_id: settings.default_locator_id ?? null,
         // branch_name: settings.branch_name ?? null

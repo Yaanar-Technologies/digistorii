@@ -26,6 +26,7 @@ import {
   ArrowsRightLeftIcon,
   Cog6ToothIcon,
   BanknotesIcon,
+  ShoppingCartIcon,
 } from "@heroicons/react/24/outline";
 import { canAccess } from "@/lib/accessControl";
 import { ResponsibilityAccessKey } from "@/lib/userResponsibilities";
@@ -36,6 +37,8 @@ type NavItem = {
   icon: React.ReactNode;
   path?: string;
   permission?: ResponsibilityAccessKey;
+  ecommerce_access?: boolean;
+  pos_access?: boolean;
   subItems?: { name: string; path: string; pro?: boolean; new?: boolean }[];
 };
 
@@ -86,42 +89,47 @@ const navItems: NavItem[] = [
     name: "Sales Billing",
     icon: <Cash />,
     permission: "sales_billing_access",
+    pos_access: true,
     // subItems: [
     //    {name: "Sales Billing" ,path:"/workspace/transactions/sales",pro:false}
     // ],
     path: "/workspace/transactions/sales",
   },
   {
+    name: "E-Commerce",
+    icon: <ShoppingCartIcon className="w-5 h-5" />,
+    ecommerce_access: true,
+    subItems: [
+      { name: "Store Settings", path: "/workspace/ecom-config/settings", pro: false },
+      { name: "Payment Gateway", path: "/workspace/settings/payments", pro: false },
+      { name: "Product Catalog", path: "/workspace/ecom-config/products", pro: false },
+      { name: "Theme & Customize", path: "/workspace/ecom-config/theme", pro: false },
+      { name: "Online Orders", path: "/workspace/ecom-orders", pro: false },
+    ],
+  },
+  {
+    name: "Finance",
+    icon: <BanknotesIcon className="w-5 h-5" />,
+    permission: "finance_access",
+    path: "/workspace/finance",
+  },
+  {
     name: "Reports",
     icon: <TableIcon />,
     permission: "reports_access",
     subItems: [
+      { name: "Product Variant Report", path: "/workspace/reports/product-variants", pro: false },
       { name: "Stock Ledger", path: "/workspace/reports/stock-ledger-report", pro: false },
       { name: "PO Summary Report", path: "/workspace/reports/po-summary-report", pro: false },
       { name: "PO Items Report", path: "/workspace/reports/po-items-report", pro: false },
+      { name: "Credit Note Report", path: "/workspace/reports/credit-note-report", pro: false },
     ],
   },
   {
-    name: "Settings",
+    name: "Administration",
     icon: <IconSettings />,
     permission: "settings_access",
-    subItems: [
-      { name: "Categories", path: "/workspace/inventory/categories", pro: false },
-      { name: "Fittings", path: "/workspace/inventory/fittings", pro: false },
-      { name: "Colors", path: "/workspace/inventory/colors", pro: false },
-      { name: "Materials", path: "/workspace/inventory/materials", pro: false },
-      { name: "UOM", path: "/workspace/inventory/uom", pro: false },
-      { name: "Tax", path: "/workspace/inventory/tax", pro: false },
-      { name: "Payment Modes", path: "/workspace/inventory/payment-mode", pro: false },
-      { name: "Payment Terms", path: "/workspace/inventory/payment-terms", pro: false },
-      // { name: "Currencies", path: "/workspace/inventory/currencies", pro: false },
-      { name: "Currencies", path: "/workspace/inventory/currency-rate", pro: false },
-      { name: "Store Location", path: "/workspace/inventory/location", pro: false },
-      { name: "Warehouse", path: "/workspace/inventory/warehouse", pro: false },
-      { name: "Locator", path: "/workspace/inventory/locator", pro: false },
-      { name: "Despatch Terms", path: "/workspace/inventory/despatch-terms", pro: false },
-
-    ],
+    path: "/workspace/administration/masters",
   }
   // {
   //   name: "Transactions",
@@ -140,7 +148,7 @@ const AppSidebar: React.FC = () => {
 
   // Replace the pathname.split logic with useParams
   const params = useParams();
-  const company = params.company as string || "";
+  const company = (params?.company as string) || user?.company_name || "";
 
   const [openSubmenu, setOpenSubmenu] = useState<{
     // type: "main" | "others";
@@ -206,9 +214,28 @@ const AppSidebar: React.FC = () => {
     }
   }, [openSubmenu]);
 
-  const allowedNavItems = navItems.filter((item) =>
-    item.permission ? canAccess(user?.permissions, item.permission) : true
-  );
+  const allowedNavItems = navItems.filter((item) => {
+    if (item.name === "Finance") {
+      const isPrivileged =
+        user?.responsibility_name === "Admin" ||
+        user?.responsibility_name === "finance_team" ||
+        canAccess(user?.permissions, "finance_access");
+      if (!isPrivileged) return false;
+      return true;
+    }
+    if (item.permission && !canAccess(user?.permissions, item.permission)) {
+      return false;
+    }
+    if (item.ecommerce_access) {
+      if (!user?.ecommerce_access || !canAccess(user?.permissions, "ecommerce_access")) {
+        return false;
+      }
+    }
+    if (item.pos_access && !user?.pos_access) {
+      return false;
+    }
+    return true;
+  });
 
   const renderMenuItems = (navItems: NavItem[], menuType: "main" | "others") => (
     <ul className="flex flex-col gap-4">

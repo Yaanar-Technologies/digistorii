@@ -4,7 +4,7 @@ import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { HiEye, HiEyeOff, HiMail, HiArrowLeft } from "react-icons/hi";
 import {
-  UserCircleIcon,LockClosedIcon
+  UserCircleIcon, LockClosedIcon
 } from "@heroicons/react/24/outline";
 import { useUser } from "@/context/CurrentUserContext";
 import { ShoppingCartIcon, CubeIcon, DocumentTextIcon, CurrencyRupeeIcon } from "@heroicons/react/24/outline";
@@ -27,8 +27,87 @@ export default function LoginForm({ company }: Props) {
   const [showPassword, setShowPassword] = useState(false);
   const [realCompanyName, setRealCompanyName] = useState<string>("");
   const [isForgotPassword, setIsForgotPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState(false);
+  const [checkingSession, setCheckingSession] = useState(true);
 
-  const { setUser } = useUser();
+  const { user, setUser } = useUser();
+
+  // Auto-redirect if an active session already exists for this company
+  useEffect(() => {
+    let isCancelled = false;
+
+    const checkExistingSession = async () => {
+      if (!company) {
+        setCheckingSession(false);
+        return;
+      }
+
+      try {
+        let activeUser = user;
+        const normalizedCompany = company.toLowerCase();
+
+        // If user not yet in context or belongs to different company, verify via /api/auth/current-user
+        if (
+          !activeUser ||
+          (activeUser.company_name?.toLowerCase() !== normalizedCompany &&
+            activeUser.subdomain_url?.toLowerCase() !== normalizedCompany)
+        ) {
+          const res = await fetch("/api/auth/current-user");
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.success && data?.user) {
+              activeUser = data.user;
+              setUser(data.user);
+            }
+          }
+        }
+
+        // If active session matches this company, proceed to auto-redirect
+        if (
+          activeUser &&
+          (activeUser.company_name?.toLowerCase() === normalizedCompany ||
+            activeUser.subdomain_url?.toLowerCase() === normalizedCompany)
+        ) {
+          try {
+            const onboardingRes = await fetch(
+              `/api/onboarding?company=${encodeURIComponent(company)}`
+            );
+            const onboardingData = await onboardingRes.json();
+            if (
+              onboardingRes.ok &&
+              onboardingData?.success &&
+              onboardingData?.company?.setup_stage &&
+              onboardingData.company.setup_stage !== "LIVE"
+            ) {
+              if (!isCancelled) {
+                router.replace(`/setup?company=${encodeURIComponent(company)}`);
+              }
+              return;
+            }
+          } catch {
+            // Fall through to workspace
+          }
+
+          if (!isCancelled) {
+            router.replace(`/${company}/workspace`);
+          }
+          return;
+        }
+      } catch (err) {
+        console.error("Session auto-redirect verification error:", err);
+      } finally {
+        if (!isCancelled) {
+          setCheckingSession(false);
+        }
+      }
+    };
+
+    checkExistingSession();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [company, router, user, setUser]);
 
   useEffect(() => {
     setMounted(true);
@@ -40,21 +119,21 @@ export default function LoginForm({ company }: Props) {
     return re.test(email.toLowerCase());
   };
   useEffect(() => {
-  setMounted(true);
-  setYear(new Date().getFullYear());
+    setMounted(true);
+    setYear(new Date().getFullYear());
 
-  if (company) {
-    fetch(`/api/company?company=${encodeURIComponent(company)}`)
-      .then((res) => res.json())
-      .then((data) => {
-        if (data?.success && data?.company_name) {
-          setRealCompanyName(data.company_name);
-        }
-      })
-      .catch((err) => console.error("Failed to fetch company name:", err));
-  }
-}, [company]);
-const displayCompanyName =  realCompanyName ||"Company";
+    if (company) {
+      fetch(`/api/company?company=${encodeURIComponent(company)}`)
+        .then((res) => res.json())
+        .then((data) => {
+          if (data?.success && data?.company_name) {
+            setRealCompanyName(data.company_name);
+          }
+        })
+        .catch((err) => console.error("Failed to fetch company name:", err));
+    }
+  }, [company]);
+  const displayCompanyName = realCompanyName || "Company";
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -106,7 +185,7 @@ const displayCompanyName =  realCompanyName ||"Company";
       const res = await fetch(`/api/auth/login?company=${company}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ email, password, rememberMe }),
       });
 
       const data = await res.json();
@@ -140,11 +219,18 @@ const displayCompanyName =  realCompanyName ||"Company";
     }
   };
 
-  return (
-    <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-indigo-100 via-blue-50 to-purple-100 relative overflow-hidden">
-      <div className="absolute w-[500px] h-[500px] bg-blue-400/30 rounded-full blur-3xl top-[-100px] left-[-100px] animate-pulse"></div>
-      <div className="absolute w-[400px] h-[400px] bg-purple-400/30 rounded-full blur-3xl bottom-[-120px] right-[-100px] animate-pulse"></div>
+  if (checkingSession) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-100 via-gray-50 to-blue-50">
+        <div className="w-8 h-8 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
+      </div>
+    );
+  }
 
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-100 via-gray-50 to-blue-50 px-4 relative overflow-hidden">
+      <div className="absolute w-[450px] h-[450px] bg-blue-300/20 rounded-full blur-3xl top-[-120px] left-[-100px]" />
+      <div className="absolute w-[400px] h-[400px] bg-indigo-300/20 rounded-full blur-3xl bottom-[-120px] right-[-100px]" />
       <div className="relative z-10 w-full max-w-5xl grid md:grid-cols-2 bg-white/60 backdrop-blur-xl shadow-2xl rounded-3xl overflow-hidden border border-white/30">
         {/* Left Side Branding */}
         <div className="hidden md:flex flex-col justify-center items-center bg-gradient-to-br from-indigo-600 via-blue-600 to-purple-600 text-white p-12 relative overflow-hidden">
@@ -183,8 +269,8 @@ const displayCompanyName =  realCompanyName ||"Company";
         <div className="p-10 space-y-6">
           <div className="flex justify-center">
             <div className="bg-gradient-to-tr from-blue-600 to-indigo-600 text-white w-12 h-12 flex items-center justify-center rounded-xl shadow-md">
-  <LockClosedIcon className="w-6 h-6 text-white" /> 
-</div>
+              <LockClosedIcon className="w-6 h-6 text-white" />
+            </div>
           </div>
 
           <h2 className="text-2xl font-bold text-center text-gray-800">
@@ -252,7 +338,16 @@ const displayCompanyName =  realCompanyName ||"Company";
                   </button>
                 </div>
 
-                <div className="flex justify-end">
+                <div className="flex items-center justify-between">
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500 cursor-pointer"
+                    />
+                    <span className="text-xs text-gray-600 font-medium">Keep me signed in</span>
+                  </label>
                   <button
                     type="button"
                     onClick={() => {

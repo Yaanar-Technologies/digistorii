@@ -3,6 +3,7 @@ import { pool } from "@/lib/db";
 import { getTenantSchema } from "@/lib/tenant";
 
 const ALLOWED_TYPES = new Set(["percentage", "fixed"]);
+const ALLOWED_APPLIES_TO = new Set(["specific_variants", "entire_order"]);
 
 function asText(value: unknown): string {
   return String(value ?? "").trim();
@@ -16,11 +17,39 @@ function toNumber(value: unknown, fallback = 0): number {
 export async function GET(req: NextRequest, context: { params: Promise<{ id: string }> }) {
   const client = await pool.connect();
   try {
-    const { schema } = await getTenantSchema(req);
+    const { schema, companyId } = await getTenantSchema(req);
     const { id } = await context.params;
 
+    const subResult = await client.query(
+      `SELECT ecommerce_access, COALESCE(pos_access, TRUE) AS pos_access
+       FROM public.company_subscriptions
+       WHERE company_id = $1
+       ORDER BY
+         CASE WHEN UPPER(COALESCE(status, '')) IN ('ACTIVE', 'TRIALING') THEN 0 ELSE 1 END,
+         updated_at DESC, id DESC
+       LIMIT 1`,
+      [companyId]
+    );
+
+    const subRow = subResult.rows[0];
+    const posAccess = subRow ? Boolean(subRow.pos_access) : true;
+    const ecommerceAccess = subRow ? Boolean(subRow.ecommerce_access) : false;
+
     const discountRes = await client.query(
-      `SELECT * FROM "${schema}".discounts WHERE id = $1`,
+      `
+        SELECT
+          d.*,
+          COALESCE(d.channel, 'both') AS channel,
+          CASE 
+            WHEN d.is_active = TRUE 
+              AND (d.starts_at IS NULL OR d.starts_at <= NOW()) 
+              AND (d.ends_at IS NULL OR d.ends_at >= NOW()) 
+            THEN 'active'
+            ELSE 'inactive'
+          END AS status
+        FROM "${schema}".discounts d
+        WHERE d.id = $1
+      `,
       [id]
     );
     if (!discountRes.rows.length) {
@@ -53,6 +82,8 @@ export async function GET(req: NextRequest, context: { params: Promise<{ id: str
         variant_ids: variantsRes.rows.map((row) => Number(row.variant_id)),
         variants: variantsRes.rows,
       },
+      pos_access: posAccess,
+      ecommerce_access: ecommerceAccess,
     });
   } catch (error: any) {
     return NextResponse.json(
@@ -67,12 +98,38 @@ export async function GET(req: NextRequest, context: { params: Promise<{ id: str
 export async function PUT(req: NextRequest, context: { params: Promise<{ id: string }> }) {
   const client = await pool.connect();
   try {
-    const { schema } = await getTenantSchema(req);
+    const { schema, companyId } = await getTenantSchema(req);
     const { id } = await context.params;
     const body = await req.json();
 
+    const subResult = await client.query(
+      `SELECT ecommerce_access, COALESCE(pos_access, TRUE) AS pos_access
+       FROM public.company_subscriptions
+       WHERE company_id = $1
+       ORDER BY
+         CASE WHEN UPPER(COALESCE(status, '')) IN ('ACTIVE', 'TRIALING') THEN 0 ELSE 1 END,
+         updated_at DESC, id DESC
+       LIMIT 1`,
+      [companyId]
+    );
+    const subRow = subResult.rows[0];
+    const posAccess = subRow ? Boolean(subRow.pos_access) : true;
+    const ecommerceAccess = subRow ? Boolean(subRow.ecommerce_access) : false;
+
+    let channel: "pos" | "ecom" | "both" = (body.channel as any) || "both";
+    if (!posAccess && ecommerceAccess) {
+      channel = "ecom";
+    } else if (posAccess && !ecommerceAccess) {
+      channel = "pos";
+    } else {
+      if (!["pos", "ecom", "both"].includes(channel)) {
+        channel = "both";
+      }
+    }
+
     const name = asText(body.name);
     const discountType = asText(body.discount_type || "").toLowerCase();
+    const appliesTo = asText(body.applies_to || "specific_variants").toLowerCase();
     const value = toNumber(body.value, NaN);
     const priority = Math.max(1, Math.floor(toNumber(body.priority, 1)));
     const couponCode = asText(body.coupon_code);
@@ -92,6 +149,8 @@ export async function PUT(req: NextRequest, context: { params: Promise<{ id: str
         { status: 400 }
       );
     }
+    const resolvedAppliesTo = ALLOWED_APPLIES_TO.has(appliesTo) ? appliesTo : "specific_variants";
+
     if (!Number.isFinite(value) || value < 0) {
       return NextResponse.json({ success: false, error: "Discount value must be >= 0" }, { status: 400 });
     }
@@ -101,6 +160,14 @@ export async function PUT(req: NextRequest, context: { params: Promise<{ id: str
         { status: 400 }
       );
     }
+
+    const minOrderValue = body.min_order_value !== undefined ? Math.max(0, toNumber(body.min_order_value, 0)) : 0;
+    const totalUsageLimit = body.total_usage_limit !== undefined && body.total_usage_limit !== null && body.total_usage_limit !== ""
+      ? Math.max(1, Math.floor(toNumber(body.total_usage_limit, 1)))
+      : null;
+    const perCustomerLimit = body.per_customer_limit !== undefined && body.per_customer_limit !== null && body.per_customer_limit !== ""
+      ? Math.max(1, Math.floor(toNumber(body.per_customer_limit, 1)))
+      : null;
 
     await client.query("BEGIN");
     const updateRes = await client.query(
@@ -112,11 +179,16 @@ export async function PUT(req: NextRequest, context: { params: Promise<{ id: str
           discount_type = $3,
           value = $4,
           coupon_code = $5,
-          priority = $6,
-          starts_at = $7,
-          ends_at = $8,
-          is_active = $9
-        WHERE id = $10
+          applies_to = $6,
+          priority = $7,
+          min_order_value = $8,
+          total_usage_limit = $9,
+          per_customer_limit = $10,
+          starts_at = $11,
+          ends_at = $12,
+          is_active = $13,
+          channel = $14
+        WHERE id = $15
         RETURNING *
       `,
       [
@@ -125,10 +197,15 @@ export async function PUT(req: NextRequest, context: { params: Promise<{ id: str
         discountType,
         value,
         couponValue,
+        resolvedAppliesTo,
         priority,
+        minOrderValue,
+        totalUsageLimit,
+        perCustomerLimit,
         startsAt,
         endsAt,
         body.is_active ?? true,
+        channel,
         id,
       ]
     );
@@ -143,7 +220,7 @@ export async function PUT(req: NextRequest, context: { params: Promise<{ id: str
       [id]
     );
 
-    if (variantIds.length) {
+    if (resolvedAppliesTo === "specific_variants" && variantIds.length) {
       await client.query(
         `
           INSERT INTO "${schema}".discount_variants

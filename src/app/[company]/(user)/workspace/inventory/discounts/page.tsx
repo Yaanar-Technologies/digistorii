@@ -14,7 +14,11 @@ import {
 } from "@heroicons/react/24/outline";
 import { useTenant } from "@/context/TenantContext";
 import ProductLookupModal from "@/components/product/ProductLookupModal";
-import { useProductLookup } from "@/hooks/useProductLookup";
+import {
+  findProductByBarcodeOrCode,
+  paginateLookupSelectedFirst,
+  useProductLookup,
+} from "@/hooks/useProductLookup";
 import { usePagination } from "@/hooks/usePagination";
 import { useConfirm } from "@/hooks/useConfirm";
 import { useNotify } from "@/hooks/useNotify";
@@ -28,10 +32,13 @@ type Discount = {
   discount_type: "percentage" | "fixed";
   value: number;
   coupon_code?: string | null;
+  channel?: "pos" | "ecom" | "both";
+  applies_to?: "specific_variants" | "entire_order";
   priority: number;
   starts_at?: string | null;
   ends_at?: string | null;
   is_active: boolean;
+  status?: "active" | "inactive" | string;
   created_at?: string;
   variant_count?: number;
   variants?: DiscountVariantRow[];
@@ -51,6 +58,8 @@ const initialForm: Discount = {
   discount_type: "percentage",
   value: 0,
   coupon_code: "",
+  channel: "both",
+  applies_to: "specific_variants",
   priority: 1,
   starts_at: "",
   ends_at: "",
@@ -61,15 +70,13 @@ export default function DiscountSchemesPage() {
   const { company } = useTenant();
   const {
     items: lookupItems,
+    filteredItems: lookupFilteredItems,
     loading: lookupLoading,
     filters: lookupFilters,
     setFilters: setLookupFilters,
     page: lookupPage,
     setPage: setLookupPage,
-    totalPages: lookupTotalPages,
     itemsPerPage: lookupItemsPerPage,
-    paginatedItems: lookupPaginatedItems,
-    totalCount: lookupTotalCount,
     categoryOptions: lookupCategoryOptions,
     resetFilters: resetLookupFilters,
   } = useProductLookup({ enabled: Boolean(company) });
@@ -84,6 +91,10 @@ export default function DiscountSchemesPage() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [search, setSearch] = useState("");
   const [duplicatedFromId, setDuplicatedFromId] = useState<string | null>(null);
+  const [hasPosAccess, setHasPosAccess] = useState(true);
+  const [hasEcomAccess, setHasEcomAccess] = useState(false);
+  const [applyToPos, setApplyToPos] = useState(true);
+  const [applyToEcom, setApplyToEcom] = useState(true);
   const [preloadedVariantInfo, setPreloadedVariantInfo] = useState<
     Record<
       string,
@@ -98,6 +109,7 @@ export default function DiscountSchemesPage() {
 
   const [selectModalOpen, setSelectModalOpen] = useState(false);
   const [selectedVariantMap, setSelectedVariantMap] = useState<Record<string, boolean>>({});
+  const [scannedVariantOrder, setScannedVariantOrder] = useState<string[]>([]);
   const [barcodeValue, setBarcodeValue] = useState("");
   const [barcodeMessage, setBarcodeMessage] = useState("");
 
@@ -115,6 +127,8 @@ export default function DiscountSchemesPage() {
       const data = await res.json();
       if (data?.success) {
         setDiscounts(data.data || []);
+        if (data.pos_access !== undefined) setHasPosAccess(Boolean(data.pos_access));
+        if (data.ecommerce_access !== undefined) setHasEcomAccess(Boolean(data.ecommerce_access));
       }
     } catch (err) {
       console.error("Failed to load discounts", err);
@@ -127,7 +141,7 @@ export default function DiscountSchemesPage() {
     const needle = search.trim().toLowerCase();
     if (!needle) return discounts;
     return discounts.filter((d) =>
-      `${d.name} ${d.discount_type} ${d.value} ${d.coupon_code || ""} ${d.priority}`
+      `${d.name} ${d.discount_type} ${d.value} ${d.coupon_code || ""} ${d.priority} ${d.status || ""}`
         .toLowerCase()
         .includes(needle)
     );
@@ -154,9 +168,22 @@ export default function DiscountSchemesPage() {
     resetDeps: [search],
   });
 
-  const allFilteredSelected =
-    lookupPaginatedItems.length > 0 &&
-    lookupPaginatedItems.every((row) => selectedVariantMap[String(row.variant_id)]);
+  const {
+    paginatedItems: lookupPaginatedItems,
+    totalPages: lookupTotalPages,
+    totalCount: lookupTotalCount,
+    currentPage: lookupCurrentPage,
+  } = useMemo(
+    () =>
+      paginateLookupSelectedFirst(
+        lookupFilteredItems,
+        (row) => Boolean(selectedVariantMap[String(row.variant_id)]),
+        lookupPage,
+        lookupItemsPerPage,
+        scannedVariantOrder
+      ),
+    [lookupFilteredItems, selectedVariantMap, lookupPage, lookupItemsPerPage, scannedVariantOrder]
+  );
 
   const toggleSelectAll = (checked: boolean, rows: ProductLookupItem[]) => {
     if (!checked) {
@@ -220,29 +247,47 @@ export default function DiscountSchemesPage() {
 
   const handleBarcodeSubmit = (value?: string) => {
     const barcode = String(value ?? barcodeValue).trim();
+    setBarcodeValue("");
     if (!barcode) return;
-    const match = lookupItems.find((item) => String(item.barcode || "") === barcode);
+    const match = findProductByBarcodeOrCode(lookupItems, barcode);
     if (!match) {
-      setBarcodeMessage(`Barcode "${barcode}" not found.`);
+      setBarcodeMessage("");
+      notify(`Product with barcode ${barcode} not found.`, { severity: "warning" });
       return;
     }
+    const key = String(match.variant_id);
     setBarcodeMessage("");
-    setSelectedVariantMap((prev) => ({ ...prev, [String(match.variant_id)]: true }));
-    setBarcodeValue("");
+    setSelectedVariantMap((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+    setScannedVariantOrder((prev) => [key, ...prev.filter((id) => id !== key)]);
+    if (!lookupFilteredItems.some((item) => item.variant_id === match.variant_id)) {
+      resetLookupFilters();
+    }
+    setLookupPage(1);
   };
 
   const resetForm = () => {
     setForm(initialForm);
     setSelectedVariantMap({});
+    setScannedVariantOrder([]);
     setErrors({});
     setDuplicatedFromId(null);
     setPreloadedVariantInfo({});
     resetLookupFilters();
+    if (!hasPosAccess && hasEcomAccess) {
+      setApplyToPos(false);
+      setApplyToEcom(true);
+    } else if (hasPosAccess && !hasEcomAccess) {
+      setApplyToPos(true);
+      setApplyToEcom(false);
+    } else {
+      setApplyToPos(true);
+      setApplyToEcom(true);
+    }
   };
 
   const openCreate = () => {
-    setShowForm(true);
     resetForm();
+    setShowForm(true);
   };
 
   const openEdit = async (discount: Discount) => {
@@ -256,7 +301,11 @@ export default function DiscountSchemesPage() {
       if (!data?.success) {
         throw new Error(data?.error || "Failed to load discount");
       }
+      if (data.pos_access !== undefined) setHasPosAccess(Boolean(data.pos_access));
+      if (data.ecommerce_access !== undefined) setHasEcomAccess(Boolean(data.ecommerce_access));
+
       const row = data.data;
+      const ch = (row.channel as "pos" | "ecom" | "both") || "both";
       setForm({
         id: row.id,
         name: row.name || "",
@@ -264,11 +313,28 @@ export default function DiscountSchemesPage() {
         discount_type: row.discount_type,
         value: Number(row.value || 0),
         coupon_code: row.coupon_code || "",
+        channel: ch,
+        applies_to: row.applies_to || "specific_variants",
         priority: Number(row.priority || 1),
         starts_at: row.starts_at ? String(row.starts_at).slice(0, 10) : "",
         ends_at: row.ends_at ? String(row.ends_at).slice(0, 10) : "",
         is_active: Boolean(row.is_active),
       });
+
+      const effectivePos = data.pos_access !== undefined ? Boolean(data.pos_access) : hasPosAccess;
+      const effectiveEcom = data.ecommerce_access !== undefined ? Boolean(data.ecommerce_access) : hasEcomAccess;
+
+      if (effectivePos && effectiveEcom) {
+        setApplyToPos(ch === "both" || ch === "pos");
+        setApplyToEcom(ch === "both" || ch === "ecom");
+      } else if (effectiveEcom) {
+        setApplyToPos(false);
+        setApplyToEcom(true);
+      } else {
+        setApplyToPos(true);
+        setApplyToEcom(false);
+      }
+
       setDuplicatedFromId(null);
       const map: Record<string, boolean> = {};
       (row.variant_ids || []).forEach((id: number) => {
@@ -333,9 +399,16 @@ export default function DiscountSchemesPage() {
     if (form.starts_at && form.ends_at && form.starts_at > form.ends_at) {
       next.ends_at = "End date must be after start date";
     }
-    if (selectedVariantIds.length === 0) {
-      next.variants = "Select at least one variant";
+    if (form.applies_to === "specific_variants" && selectedVariantIds.length === 0) {
+      next.variants = "Select at least one variant or switch discount scope to 'Entire Order'";
     }
+
+    if (hasPosAccess && hasEcomAccess) {
+      if (!applyToPos && !applyToEcom) {
+        next.channel = "Select at least one channel";
+      }
+    }
+
     setErrors(next);
     return Object.keys(next).length === 0;
   };
@@ -344,17 +417,30 @@ export default function DiscountSchemesPage() {
     if (!validate()) return;
     try {
       setSaving(true);
+      let channel: "pos" | "ecom" | "both" = "both";
+      if (hasPosAccess && hasEcomAccess) {
+        if (applyToPos && applyToEcom) channel = "both";
+        else if (applyToPos) channel = "pos";
+        else channel = "ecom";
+      } else if (hasEcomAccess && !hasPosAccess) {
+        channel = "ecom";
+      } else {
+        channel = "pos";
+      }
+
       const payload = {
         name: form.name,
         description: form.description,
         discount_type: form.discount_type,
         value: form.value,
         coupon_code: form.coupon_code || null,
+        channel,
+        applies_to: form.applies_to || "specific_variants",
         priority: form.priority,
         starts_at: form.starts_at || null,
         ends_at: form.ends_at || null,
         is_active: duplicatedFromId ? true : form.is_active,
-        variant_ids: selectedVariantIds,
+        variant_ids: form.applies_to === "entire_order" ? [] : selectedVariantIds,
       };
       const isEdit = Boolean(form.id);
       if (isEdit) {
@@ -442,9 +528,7 @@ export default function DiscountSchemesPage() {
       });
       const data = await res.json();
       if (!data?.success) throw new Error(data?.error || "Failed to update status");
-      setDiscounts((prev) =>
-        prev.map((row) => (row.id === discount.id ? { ...row, is_active: !discount.is_active } : row))
-      );
+      await fetchDiscounts();
     } catch (err) {
       console.error(err);
     }
@@ -461,17 +545,31 @@ export default function DiscountSchemesPage() {
       if (!data?.success) throw new Error(data?.error || "Failed to load discount");
 
       const row = data.data;
+      const ch = (row.channel as "pos" | "ecom" | "both") || "both";
       setForm({
         name: row.name || "",
         description: row.description || "",
         discount_type: row.discount_type,
         value: Number(row.value || 0),
         coupon_code: "",
+        channel: ch,
+        applies_to: row.applies_to || "specific_variants",
         priority: Number(row.priority || 1),
         starts_at: row.starts_at ? String(row.starts_at).slice(0, 10) : "",
         ends_at: row.ends_at ? String(row.ends_at).slice(0, 10) : "",
         is_active: true,
       });
+
+      if (hasPosAccess && hasEcomAccess) {
+        setApplyToPos(ch === "both" || ch === "pos");
+        setApplyToEcom(ch === "both" || ch === "ecom");
+      } else if (hasEcomAccess) {
+        setApplyToPos(false);
+        setApplyToEcom(true);
+      } else {
+        setApplyToPos(true);
+        setApplyToEcom(false);
+      }
       const map: Record<string, boolean> = {};
       (row.variant_ids || []).forEach((id: number) => {
         map[String(id)] = true;
@@ -562,6 +660,8 @@ export default function DiscountSchemesPage() {
                     <th className="ui-table-th">Name</th>
                     <th>Type</th>
                     <th>Value</th>
+                    <th>Scope</th>
+                    <th>Channel</th>
                     <th>Coupon</th>
                     <th>Start Date</th>
                     <th>End Date</th>
@@ -573,7 +673,7 @@ export default function DiscountSchemesPage() {
                 <tbody>
                   {loading ? (
                     <tr className="ui-table-row">
-                      <td colSpan={9} className="ui-loading-row">
+                      <td colSpan={11} className="ui-loading-row">
                         Loading...
                       </td>
                     </tr>
@@ -583,16 +683,43 @@ export default function DiscountSchemesPage() {
                         <td className="ui-table-th">{d.name}</td>
                         <td className="text-center capitalize">{d.discount_type}</td>
                         <td className="ui-table-td-center">{Number(d.value || 0).toFixed(2)}</td>
+                        <td className="ui-table-td-center">
+                          <span className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+                            d.applies_to === "entire_order" ? "bg-purple-100 text-purple-700" : "bg-blue-100 text-blue-700"
+                          }`}>
+                            {d.applies_to === "entire_order" ? "Entire Order" : "Specific Items"}
+                          </span>
+                        </td>
+                        <td className="ui-table-td-center">
+                          {d.channel === "pos" ? (
+                            <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                              POS
+                            </span>
+                          ) : d.channel === "ecom" ? (
+                            <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+                              E-Com
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              POS & E-Com
+                            </span>
+                          )}
+                        </td>
                         <td className="ui-table-td-center">{d.coupon_code || "-"}</td>
                         <td className="ui-table-td-center">{d.starts_at ? String(d.starts_at).slice(0, 10) : "-"}</td>
                         <td className="ui-table-td-center">{d.ends_at ? String(d.ends_at).slice(0, 10) : "-"}</td>
                         <td className="ui-table-td-center">{d.priority}</td>
                         <td className="ui-table-td-center">
                           <span
-                            className={`px-2 py-1 rounded-full text-[10px] font-bold ${d.is_active ? "bg-green-100 text-green-700" : "bg-red-100 text-red-700"
-                              }`}
+                            className={`px-2 py-1 rounded-full text-[10px] font-bold ${
+                              (d.status ?? (d.is_active ? "active" : "inactive")) === "active"
+                                ? "bg-green-100 text-green-700"
+                                : "bg-red-100 text-red-700"
+                            }`}
                           >
-                            {d.is_active ? "ACTIVE" : "INACTIVE"}
+                            {((d.status ?? (d.is_active ? "active" : "inactive")) === "active"
+                              ? "ACTIVE"
+                              : "INACTIVE")}
                           </span>
                         </td>
                         <td className="ui-table-td-center">
@@ -612,7 +739,7 @@ export default function DiscountSchemesPage() {
                     ))
                   ) : (
                     <tr>
-                      <td colSpan={9} className="ui-loading-row">
+                      <td colSpan={11} className="ui-loading-row">
                         No records found.
                       </td>
                     </tr>
@@ -824,12 +951,32 @@ export default function DiscountSchemesPage() {
                 <input
                   value={form.coupon_code || ""}
                   onChange={(e) => setForm({ ...form, coupon_code: e.target.value })}
+                  placeholder="e.g. SAVE20 (Optional)"
                   className="w-full border p-3 rounded"
                 />
               </div>
 
-              <div className="md:col-span-2">
-                <label className="inline-flex items-center gap-2 text-sm font-medium">
+              <div>
+                <label className="text-sm font-semibold mb-1 block">
+                  Applies To <span className="text-red-500">*</span>
+                </label>
+                <select
+                  value={form.applies_to || "specific_variants"}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      applies_to: e.target.value as "specific_variants" | "entire_order",
+                    })
+                  }
+                  className="w-full border p-3 rounded"
+                >
+                  <option value="specific_variants">Specific Variants Only</option>
+                  <option value="entire_order">Entire Order / All Products</option>
+                </select>
+              </div>
+
+              <div className="flex items-center">
+                <label className="inline-flex items-center gap-2 text-sm font-medium mt-6">
                   <input
                     type="checkbox"
                     checked={form.is_active}
@@ -840,6 +987,70 @@ export default function DiscountSchemesPage() {
                 </label>
               </div>
             </div>
+          </section>
+
+          <section className="rounded-xl border border-gray-200 p-5 space-y-4">
+            <h3 className="text-sm font-semibold uppercase tracking-wide text-gray-600">Sales Channels</h3>
+            {hasPosAccess && hasEcomAccess ? (
+              <div>
+                <p className="text-xs text-gray-500 mb-3">
+                  Choose which sales channels this discount scheme should be available on:
+                </p>
+                <div className="flex flex-wrap items-center gap-6">
+                  <label className="inline-flex items-center gap-2 text-sm font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={applyToPos}
+                      onChange={(e) => {
+                        setApplyToPos(e.target.checked);
+                        if (errors.channel) {
+                          setErrors((prev) => {
+                            const next = { ...prev };
+                            delete next.channel;
+                            return next;
+                          });
+                        }
+                      }}
+                      className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>Apply to POS</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-sm font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={applyToEcom}
+                      onChange={(e) => {
+                        setApplyToEcom(e.target.checked);
+                        if (errors.channel) {
+                          setErrors((prev) => {
+                            const next = { ...prev };
+                            delete next.channel;
+                            return next;
+                          });
+                        }
+                      }}
+                      className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>Apply to E-Commerce</span>
+                  </label>
+                </div>
+                {errors.channel && (
+                  <p className="text-red-500 text-sm mt-2">{errors.channel}</p>
+                )}
+              </div>
+            ) : hasEcomAccess ? (
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-blue-100 text-blue-800">
+                  Applies to E-Commerce (POS not included in current plan)
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-800">
+                  Applies to POS (E-Commerce not included in current plan)
+                </span>
+              </div>
+            )}
           </section>
 
           <section className="rounded-xl border border-gray-200 p-5 space-y-4">
@@ -869,72 +1080,83 @@ export default function DiscountSchemesPage() {
             </div>
           </section>
 
-          <section className="rounded-xl border border-gray-200 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-semibold uppercase tracking-wide text-gray-600">
-                  Selected Variants
-                </h3>
-                <p className="text-xs text-gray-500 mt-1">
-                  {selectedVariantIds.length} variant{selectedVariantIds.length === 1 ? "" : "s"} selected
-                </p>
+          {form.applies_to === "entire_order" ? (
+            <section className="rounded-xl border border-purple-200 bg-purple-50/50 p-5 space-y-2">
+              <h3 className="text-sm font-semibold uppercase tracking-wide text-purple-900">
+                Entire Order Discount Scope
+              </h3>
+              <p className="text-sm text-purple-700">
+                This discount automatically applies to all eligible products in the order / entire cart. Variant selection is not required.
+              </p>
+            </section>
+          ) : (
+            <section className="rounded-xl border border-gray-200 p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-semibold uppercase tracking-wide text-gray-600">
+                    Selected Variants
+                  </h3>
+                  <p className="text-xs text-gray-500 mt-1">
+                    {selectedVariantIds.length} variant{selectedVariantIds.length === 1 ? "" : "s"} selected
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectModalOpen(true);
+                    resetLookupFilters();
+                  }}
+                  className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white"
+                >
+                  Select Variants
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectModalOpen(true);
-                  resetLookupFilters();
-                }}
-                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white"
-              >
-                Select Variants
-              </button>
-            </div>
 
-            <div className="bg-white rounded-xl shadow overflow-x-auto">
-              <div className="max-h-[280px] overflow-y-auto">
-                <table className="ui-table">
-                  <thead className="bg-indigo-50 text-gray-600 text-sm sticky top-0 z-10">
-                    <tr className="ui-table-row">
-                      <th className="ui-table-th">Product</th>
-                      <th className="ui-table-th">Variant</th>
-                      <th className="ui-table-th">SKU</th>
-                      <th className="ui-table-th">Barcode</th>
-                      <th className="p-3 text-center w-12"></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {selectedVariantRows.length === 0 ? (
-                      <tr className="border-t">
-                        <td colSpan={5} className="p-6 text-center text-gray-500">
-                          No variants selected.
-                        </td>
+              <div className="bg-white rounded-xl shadow overflow-x-auto">
+                <div className="max-h-[280px] overflow-y-auto">
+                  <table className="ui-table">
+                    <thead className="bg-indigo-50 text-gray-600 text-sm sticky top-0 z-10">
+                      <tr className="ui-table-row">
+                        <th className="ui-table-th">Product</th>
+                        <th className="ui-table-th">Variant</th>
+                        <th className="ui-table-th">SKU</th>
+                        <th className="ui-table-th">Barcode</th>
+                        <th className="p-3 text-center w-12"></th>
                       </tr>
-                    ) : (
-                      selectedVariantRows.map((row) => (
-                        <tr key={row.variantId} className="ui-table-row">
-                          <td className="ui-table-td">{row.product}</td>
-                          <td className="ui-table-td">{row.variant}</td>
-                          <td className="ui-table-td">{row.sku}</td>
-                          <td className="ui-table-td">{row.barcode}</td>
-                          <td className="ui-table-td-center">
-                            <button
-                              type="button"
-                              onClick={() => removeSelectedVariant(row.variantId)}
-                              className="text-red-600 hover:text-red-800 inline-flex items-center justify-center"
-                            >
-                              <TrashIcon className="w-4 h-4" />
-                            </button>
+                    </thead>
+                    <tbody>
+                      {selectedVariantRows.length === 0 ? (
+                        <tr className="border-t">
+                          <td colSpan={5} className="p-6 text-center text-gray-500">
+                            No variants selected.
                           </td>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+                      ) : (
+                        selectedVariantRows.map((row) => (
+                          <tr key={row.variantId} className="ui-table-row">
+                            <td className="ui-table-td">{row.product}</td>
+                            <td className="ui-table-td">{row.variant}</td>
+                            <td className="ui-table-td">{row.sku}</td>
+                            <td className="ui-table-td">{row.barcode}</td>
+                            <td className="ui-table-td-center">
+                              <button
+                                type="button"
+                                onClick={() => removeSelectedVariant(row.variantId)}
+                                className="text-red-600 hover:text-red-800 inline-flex items-center justify-center"
+                              >
+                                <TrashIcon className="w-4 h-4" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            </div>
-            {errors.variants && <p className="text-red-500 text-sm">{errors.variants}</p>}
-          </section>
+              {errors.variants && <p className="text-red-500 text-sm">{errors.variants}</p>}
+            </section>
+          )}
 
           <div className="flex justify-end gap-3 pt-4 border-t">
             <button
@@ -965,6 +1187,7 @@ export default function DiscountSchemesPage() {
           onClose={() => setSelectModalOpen(false)}
           onAddSelected={() => setSelectModalOpen(false)}
           items={lookupPaginatedItems}
+          allItems={lookupItems}
           loading={lookupLoading}
           filters={lookupFilters}
           onFiltersChange={(next) => {
@@ -972,7 +1195,7 @@ export default function DiscountSchemesPage() {
             setLookupPage(1);
           }}
           categoryOptions={lookupCategoryOptions}
-          page={lookupPage}
+          page={lookupCurrentPage}
           totalPages={lookupTotalPages}
           itemsPerPage={lookupItemsPerPage}
           totalCount={lookupTotalCount}

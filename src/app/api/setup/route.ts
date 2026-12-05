@@ -2,8 +2,10 @@ import { NextResponse } from "next/server";
 import { pool } from "@/lib/db";
 import { hashPassword } from "@/lib/hash";
 import { createCompanySchema } from "@/lib/schema";
-import { ensureDB } from "@/lib/ensure-db";
+import { createOnboardingCookie } from "@/lib/onboardingAuth";
+//import { ensureDB } from "@/lib/ensure-db";
 import { ensureCompanyResponsibilities, getResponsibilitiesForCompany } from "@/lib/userResponsibilities";
+import { companySlugSchema } from "@/lib/reservedSlugs";
 
 type SetupPayload = {
   businessName?: string;
@@ -21,19 +23,21 @@ type SetupPayload = {
 
 function normalizePayload(payload: SetupPayload) {
   const businessName = (payload.businessName || payload.company_name || "").trim();
-  const slug = (payload.slug || payload.subdomain_url || "").trim().toLowerCase();
+  const rawSlug = (payload.slug || payload.subdomain_url || "").trim().toLowerCase();
   const ownerName = (payload.ownerName || payload.full_name || "").trim();
   const ownerEmail = (payload.ownerEmail || payload.email || "").trim().toLowerCase();
   const ownerPhone = (payload.ownerPhone || payload.phone || "").trim();
   const password = payload.password || "";
 
-  if (!businessName || !slug || !ownerName || !ownerEmail || !ownerPhone || !password) {
+  if (!businessName || !rawSlug || !ownerName || !ownerEmail || !ownerPhone || !password) {
     throw new Error("Missing required fields");
   }
 
-  if (!/^[a-z0-9-]{3,40}$/.test(slug)) {
-    throw new Error("Invalid slug format");
+  const slugResult = companySlugSchema.safeParse(rawSlug);
+  if (!slugResult.success) {
+    throw new Error(slugResult.error.issues[0]?.message || "Invalid slug format");
   }
+  const slug = slugResult.data;
 
   if (password.length < 8) {
     throw new Error("Password must be at least 8 characters");
@@ -50,7 +54,7 @@ function normalizePayload(payload: SetupPayload) {
 }
 
 export async function POST(req: Request) {
-  await ensureDB();
+  //await ensureDB();
   const body = (await req.json()) as SetupPayload;
   const input = normalizePayload(body);
   const client = await pool.connect();
@@ -140,7 +144,7 @@ export async function POST(req: Request) {
 
     await client.query("COMMIT");
 
-    return NextResponse.json({
+    const response = NextResponse.json({
       success: true,
       message: "Company and Admin User created successfully",
       companyId,
@@ -148,6 +152,10 @@ export async function POST(req: Request) {
       setup_stage: "ACCOUNT_CREATED",
       onboardingUrl: `/setup?company=${encodeURIComponent(input.slug)}`,
     });
+    // Signed session that lets this browser continue onboarding for this company only.
+    const onboardingCookie = await createOnboardingCookie(companyId, input.slug);
+    response.cookies.set(onboardingCookie.name, onboardingCookie.value, onboardingCookie.options);
+    return response;
   } catch (err: any) {
     await client.query("ROLLBACK");
 

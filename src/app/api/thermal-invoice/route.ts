@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Pool } from "pg";
 import { getTenantSchema } from "@/lib/tenant";
+import { loadBillReturnInfo } from "@/lib/salesReturns";
+import { loadPosBillSettings } from "@/lib/posBillSettingsServer";
+import { loadRefundPolicy } from "@/lib/customerWallet";
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
 });
@@ -60,7 +63,10 @@ export async function GET(request: NextRequest) {
     const paymentsQuery = `
       SELECT 
         pm.name as payment_mode_name,
-        sp.amount
+        sp.amount,
+        sp.paid_amount,
+        sp.actual_amount,
+        sp.return_change
       FROM ${schema}.sales_payments sp
       LEFT JOIN ${schema}.payment_modes pm ON pm.id = sp.payment_mode_id
       LEFT JOIN ${schema}.sales_header sh ON sh.id = sp.sales_id
@@ -69,9 +75,33 @@ export async function GET(request: NextRequest) {
     const paymentsResult = await pool.query(paymentsQuery, [salesNo]);
     const paymentModes = paymentsResult.rows.map(row => ({
       name: row.payment_mode_name || "Unknown Mode",
-      amount: parseFloat(row.amount || 0)
+      amount: parseFloat(row.amount || 0),
+      paid_amount: parseFloat(row.paid_amount || 0),
+      actual_amount: parseFloat(row.actual_amount || 0),
+      return_change: parseFloat(row.return_change || 0)
     }));
+    // Return / exchange details (credit note) and bill print settings; optional, never block printing
+    let returnInfo = null;
+    let billSettings = null;
+    let returnPolicyText = "";
+    try {
+      const idRes = await pool.query(`SELECT id FROM ${schema}.sales_header WHERE sales_no = $1 LIMIT 1`, [salesNo]);
+      const salesHeaderId = Number(idRes.rows[0]?.id);
+      if (salesHeaderId) returnInfo = await loadBillReturnInfo(pool, schema, salesHeaderId);
+    } catch (e) {
+      console.warn("Thermal invoice: return info unavailable", e);
+    }
+    try {
+      billSettings = await loadPosBillSettings(pool, schema);
+      returnPolicyText = (await loadRefundPolicy(pool, schema)).returnPolicyText;
+    } catch (e) {
+      console.warn("Thermal invoice: bill settings unavailable", e);
+    }
+
     return NextResponse.json({
+      returnInfo,
+      billSettings,
+      returnPolicyText,
       company: {
         company_name: companyData.company_name,
         gst_number: companyData.gst_number,

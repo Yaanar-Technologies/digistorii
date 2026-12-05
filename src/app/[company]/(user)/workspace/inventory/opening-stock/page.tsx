@@ -6,7 +6,7 @@ import dynamic from "next/dynamic";
 import { ChevronLeftIcon, ChevronRightIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import { useTenant } from "@/context/TenantContext";
 import { apiFetch } from "@/lib/apiFetch";
-import { useProductLookup } from "@/hooks/useProductLookup";
+import { applyProductLookupFilters, findProductByBarcodeOrCode, useProductLookup } from "@/hooks/useProductLookup";
 import { usePagination } from "@/hooks/usePagination";
 import { attachRuleValidationListeners, getRuleValidationError } from "@/lib/formValidationRules";
 import type { ProductLookupItem } from "@/lib/product-lookup";
@@ -82,6 +82,7 @@ export default function OpeningStockPage() {
   const [productModalError, setProductModalError] = useState("");
   const [docLoading, setDocLoading] = useState(false);
   const [selectedVariantMap, setSelectedVariantMap] = useState<Record<string, boolean>>({});
+  const [scannedVariantOrder, setScannedVariantOrder] = useState<string[]>([]);
   const [barcodeValue, setBarcodeValue] = useState("");
   const [barcodeMessage, setBarcodeMessage] = useState("");
   const [openingStockSearch, setOpeningStockSearch] = useState("");
@@ -221,7 +222,11 @@ export default function OpeningStockPage() {
     setPage: setLookupPage,
     itemsPerPage: lookupItemsPerPage,
     categoryOptions: lookupCategoryOptions,
-  } = useProductLookup({ enabled: Boolean(company) });
+  } = useProductLookup({
+    enabled: Boolean(company),
+    module: "ops",
+    warehouseId: form.warehouse_id,
+  });
 
   function openForm() {
     setShowForm(true);
@@ -369,27 +374,30 @@ export default function OpeningStockPage() {
   }, [selectedItems]);
 
   const filteredLookupItems = useMemo(() => {
-    const search = lookupFilters.search.trim().toLowerCase();
     const withoutSelected = lookupItems.filter((item) => !selectedSkuSet.has(item.sku));
-    return withoutSelected.filter((item) => {
-      const matchSearch = search
-        ? `${item.sku} ${item.name}`.toLowerCase().includes(search)
-        : true;
-      const matchType = lookupFilters.type ? item.type === lookupFilters.type : true;
-      const matchCategory = lookupFilters.category
-        ? String(item.category_name || "") === lookupFilters.category
-        : true;
-      const matchSource = lookupFilters.source ? item.source === lookupFilters.source : true;
-      return matchSearch && matchType && matchCategory && matchSource;
-    });
+    return applyProductLookupFilters(withoutSelected, lookupFilters);
   }, [lookupFilters, lookupItems, selectedSkuSet]);
 
   const sortedLookupItems = useMemo(() => {
+    const rank = new Map<string, number>();
+    scannedVariantOrder.forEach((id, idx) => rank.set(String(id), idx));
     return [...filteredLookupItems].sort((a, b) => {
+      const aSelected = Boolean(selectedVariantMap[String(a.variant_id)]);
+      const bSelected = Boolean(selectedVariantMap[String(b.variant_id)]);
+      if (aSelected !== bSelected) return aSelected ? -1 : 1;
+      if (aSelected && bSelected) {
+        const ra = rank.get(String(a.variant_id));
+        const rb = rank.get(String(b.variant_id));
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined) return -1;
+        if (rb !== undefined) return 1;
+      }
+      // A sort chosen in the lookup (e.g. newest GRN first) wins over the default order.
+      if (lookupFilters.sort) return 0;
       if (b.product_id !== a.product_id) return b.product_id - a.product_id;
       return b.variant_id - a.variant_id;
     });
-  }, [filteredLookupItems]);
+  }, [filteredLookupItems, selectedVariantMap, scannedVariantOrder, lookupFilters.sort]);
 
   const lookupTotalCount = sortedLookupItems.length;
   const lookupTotalPages = Math.max(1, Math.ceil(lookupTotalCount / lookupItemsPerPage));
@@ -564,6 +572,7 @@ export default function OpeningStockPage() {
     setProductModalOpen(true);
     setProductModalError("");
     setSelectedVariantMap({});
+    setScannedVariantOrder([]);
     setBarcodeValue("");
     setBarcodeMessage("");
   }
@@ -572,6 +581,7 @@ export default function OpeningStockPage() {
     setProductModalOpen(false);
     setProductModalError("");
     setSelectedVariantMap({});
+    setScannedVariantOrder([]);
     setBarcodeValue("");
     setBarcodeMessage("");
   }
@@ -620,10 +630,12 @@ export default function OpeningStockPage() {
 
   const handleBarcodeSubmit = (value?: string) => {
     const barcode = String(value ?? barcodeValue).trim();
+    setBarcodeValue("");
     if (!barcode) return;
-    const match = lookupItems.find((item) => String(item.barcode || "") === barcode);
+    const match = findProductByBarcodeOrCode(lookupItems, barcode);
     if (!match) {
-      setBarcodeMessage(`Barcode "${barcode}" not found.`);
+      setBarcodeMessage("");
+      notify(`Product with barcode ${barcode} not found.`, { severity: "warning" });
       return;
     }
 
@@ -632,27 +644,32 @@ export default function OpeningStockPage() {
       return;
     }
 
-    setSelectedItems((prev) => [
-      ...prev,
-      {
-        product_id: match.product_id,
-        product_code: match.code || match.product_code,
-        product_name: match.name,
-        sku: match.sku,
-        qty: "0",
-      },
-    ]);
-    setSelectedOpeningSkuMap((prev) => ({ ...prev, [match.sku]: true }));
-    setSelectedVariantMap((prev) => ({ ...prev, [String(match.variant_id)]: true }));
-    setErrors((prev) => {
-      if (!prev.items) return prev;
-      const next = { ...prev };
-      delete next.items;
-      return next;
-    });
-    setProductModalError("");
+    // Select the product in the modal (never unselect if already selected)
+    const key = String(match.variant_id);
+    setSelectedVariantMap((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+    setScannedVariantOrder((prev) => [key, ...prev.filter((id) => id !== key)]);
     setBarcodeMessage("");
-    setBarcodeValue("");
+    setProductModalError("");
+
+    // Clear filters if the item is not in the currently filtered list
+    const isInFiltered = sortedLookupItems.some((item) => item.variant_id === match.variant_id);
+    if (!isInFiltered) {
+      setLookupFilters({
+        search: "",
+        type: "",
+        category: "",
+        source: "",
+      });
+    }
+    setLookupPage(1);
+
+    // Scroll the element into view
+    setTimeout(() => {
+      const el = document.getElementById(`product-row-${match.variant_id}`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, 150);
   };
 
   return (
@@ -939,7 +956,9 @@ export default function OpeningStockPage() {
                   ))}
                 </select>
               </div>
-              <div className="flex flex-col gap-2 md:flex-row md:items-center">
+              <div className="flex flex-col gap-2 md:flex-row md:items-end">
+                <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">
+                  Opening Qty
                 <input
                   type="number"
                   min={0}
@@ -956,9 +975,9 @@ export default function OpeningStockPage() {
                       });
                     }
                   }}
-                  placeholder="Qty"
-                  className="w-full md:w-40 border rounded-lg p-2.5 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full md:w-40 border rounded-lg p-2.5 text-sm font-normal text-gray-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
+                </label>
                 <button
                   type="button"
                   onClick={applyQtyToSelected}
@@ -1092,6 +1111,7 @@ export default function OpeningStockPage() {
         onAddSelected={addSelectedProducts}
         errorMessage={productModalError}
         items={lookupPaginatedItems}
+        allItems={lookupItems}
         loading={lookupLoading}
         filters={lookupFilters}
         onFiltersChange={(next) => {
@@ -1107,14 +1127,14 @@ export default function OpeningStockPage() {
         isSelected={(item) => Boolean(selectedVariantMap[String(item.variant_id)])}
         onToggle={toggleVariantSelection}
         onToggleAll={toggleSelectAll}
-        showBarcodeInput
         barcodeValue={barcodeValue}
         barcodeMessage={barcodeMessage}
-        onBarcodeChange={(value) => {
+        onBarcodeChange={(value: string) => {
           setBarcodeValue(value);
           setBarcodeMessage("");
         }}
         onBarcodeSubmit={handleBarcodeSubmit}
+        selectedCount={selectedVariantIds.length}
       />
     </div>
   );

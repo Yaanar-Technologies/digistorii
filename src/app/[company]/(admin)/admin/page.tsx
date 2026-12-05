@@ -11,6 +11,7 @@ type User = {
   name: string;
   email: string;
   phone: string;
+  role: string;
   is_active: boolean;
   created_at: string;
 };
@@ -103,7 +104,13 @@ export default function AdminPage() {
           </h1>
           <p className="text-sm text-gray-500">Manage user access permissions and company system configurations.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            onClick={() => router.push(`/${company}/admin/settings/payments`)}
+            className="bg-white border border-gray-300 text-gray-700 px-4 py-2 rounded-lg flex items-center gap-2 hover:bg-gray-50 transition shadow"
+          >
+            Payment Gateway
+          </button>
           <button
             onClick={() => router.push(`/${company}/admin/user-responsibilities`)}
             className="bg-white border border-gray-300 text-gray-700 px-4 py-2 rounded-lg flex items-center gap-2 hover:bg-gray-50 transition shadow"
@@ -153,8 +160,9 @@ export default function AdminPage() {
                 <th className="p-3 text-left">Name</th>
                 <th className="p-3 text-left">Email</th>
                 <th className="p-3 text-left">Phone</th>
+                <th className="p-3 text-left">User Resp</th>
                 <th className="p-3 text-left">Status</th>
-                <th className="p-3 text-left">Created At</th>
+                <th className="p-3 text-left">Created On</th>
                 <th className="p-3 text-left">Actions</th>
               </tr>
             </thead>
@@ -168,11 +176,12 @@ export default function AdminPage() {
                   <td className="p-3 font-medium">{u.name}</td>
                   <td className="p-3">{u.email}</td>
                   <td className="p-3">{u.phone}</td>
+                  <td className="p-3">{u.role}</td>
                   <td className="p-3">
                     <span
                       className={`px-2 py-1 rounded-full text-xs font-semibold ${u.is_active
-                          ? "bg-green-100 text-green-800"
-                          : "bg-red-100 text-red-800"
+                        ? "bg-green-100 text-green-800"
+                        : "bg-red-100 text-red-800"
                         }`}
                     >
                       {u.is_active ? "Active" : "Inactive"}

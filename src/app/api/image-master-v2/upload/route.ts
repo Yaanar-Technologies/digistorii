@@ -115,8 +115,8 @@ export async function POST(req: NextRequest) {
 
       const targetPath = path.join(dir, finalName);
       await writeFile(targetPath, buffer);
-
       const filePath = `${tenant}/image-master/${finalName}`;
+
       const insertRes = await client.query(
         `
           INSERT INTO "${schema}".image_master

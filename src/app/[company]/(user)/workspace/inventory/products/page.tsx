@@ -8,12 +8,15 @@ import {
   ChevronLeftIcon, ChevronRightIcon, EyeIcon,
   MagnifyingGlassIcon,
   PencilSquareIcon,
-  ArchiveBoxArrowDownIcon
+  ArchiveBoxArrowDownIcon,
+  TagIcon
 } from "@heroicons/react/24/outline";
 import { useTenant } from "@/context/TenantContext";
 import { apiFetch } from "@/lib/apiFetch";
 import { usePagination } from "@/hooks/usePagination";
+import { useConfirm } from "@/hooks/useConfirm";
 import ProductFilters from "./components/ProductFilters";
+import ProductTagPrintModal, { type ProductTagSource } from "@/components/product-tags/ProductTagPrintModal";
 
 type ProductRow = {
   id: number;
@@ -77,6 +80,9 @@ const PRODUCT_IMPORT_FIELDS = [
   "low_stock_threshold",
   "backorders_allowed",
   "barcode",
+  "qty",
+  "warehouse",
+  "locator",
 ] as const;
 
 const REQUIRED_IMPORT_FIELDS = new Set<string>([
@@ -109,12 +115,18 @@ const IMPORT_FIELD_LABELS: Record<(typeof PRODUCT_IMPORT_FIELDS)[number], string
   low_stock_threshold: "Low Stock Threshold",
   backorders_allowed: "Backorders Allowed",
   barcode: "Barcode",
+  qty: "Quantity",
+  warehouse: "Warehouse",
+  locator: "Locator",
 };
 
 export default function ProductsPage() {
   const { company } = useTenant();
+  const confirm = useConfirm();
 
   const [products, setProducts] = useState<ProductRow[]>([]);
+  // Product price tag printing: null = closed
+  const [tagSource, setTagSource] = useState<ProductTagSource | null>(null);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
   const [categories, setCategories] = useState<CategoryRow[]>([]);
@@ -273,7 +285,10 @@ export default function ProductsPage() {
   }, [company, search, category, source, status, type]);
 
   async function archiveProduct(productId: number) {
-    const ok = window.confirm("Archive this product?");
+    const ok = await confirm("Are you sure you want to archive this product?", {
+      type: "warning",
+      title: "Archive Product Confirmation",
+    });
     if (!ok) return;
 
     setMessage("");
@@ -306,7 +321,12 @@ export default function ProductsPage() {
       const firstHeaders = data.sheets?.[0]?.headers || [];
       const nextMapping: Record<string, string> = {};
       PRODUCT_IMPORT_FIELDS.forEach((field) => {
-        const match = firstHeaders.find((header: string) => header.toLowerCase().replace(/[^a-z0-9]/g, "") === field.replace(/[^a-z0-9]/g, ""));
+        const normalizedField = field.replace(/[^a-z0-9]/g, "");
+        const normalizedLabel = IMPORT_FIELD_LABELS[field].toLowerCase().replace(/[^a-z0-9]/g, "");
+        const match = firstHeaders.find((header: string) => {
+          const normalizedHeader = header.toLowerCase().replace(/[^a-z0-9]/g, "");
+          return normalizedHeader === normalizedField || normalizedHeader === normalizedLabel;
+        });
         if (match) nextMapping[field] = match;
       });
       setFieldMapping(nextMapping);
@@ -464,6 +484,14 @@ export default function ProductsPage() {
           >
             Bulk Import Excel
           </button>
+          <button
+            type="button"
+            onClick={() => setTagSource({})}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+          >
+            <TagIcon className="h-4 w-4" />
+            Print Tags
+          </button>
           {/* <button
             onClick={undoLastImport}
             className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
@@ -560,6 +588,13 @@ export default function ProductsPage() {
                         >
                           <PencilSquareIcon className="w-5 h-5" />
                         </Link>
+                        <button
+                          type="button"
+                          onClick={() => setTagSource({ productIds: [Number(item.id)] })}
+                          className="text-indigo-600" title="Print Price Tags"
+                        >
+                          <TagIcon className="h-5 w-5" />
+                        </button>
                         <button
                           onClick={() => archiveProduct(item.id)}
                           className="text-indigo-600" title="Archive Product"
@@ -691,7 +726,7 @@ export default function ProductsPage() {
                     onClick={downloadTemplate}
                     className="inline-flex text-xs text-gray-600 underline hover:text-gray-800"
                   >
-                    Download Example Template
+                    Download Template
                   </button>
                   <input
                     type="file"
@@ -814,6 +849,14 @@ export default function ProductsPage() {
           </div>
         </div>
       ) : null}
+
+      <ProductTagPrintModal
+        open={tagSource !== null}
+        onClose={() => setTagSource(null)}
+        company={company}
+        source={tagSource || {}}
+        title="Print Product Tags"
+      />
     </div>
   );
 }
